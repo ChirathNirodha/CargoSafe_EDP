@@ -1,0 +1,40 @@
+#ifndef SHT30D_MANAGER_H
+#define SHT30D_MANAGER_H
+
+#include <Arduino.h>
+#include "config.h"
+
+// Alert Cause Flags
+#define SHT30_ALERT_NONE     ALERT_NONE
+#define SHT30_ALERT_TEMP_HI  ALERT_TEMP_HI
+#define SHT30_ALERT_TEMP_LO  ALERT_TEMP_LO
+#define SHT30_ALERT_HUM_HI   ALERT_HUM_HI
+#define SHT30_ALERT_HUM_LO   ALERT_HUM_LO
+
+struct SHT30_CONFIG {
+    uint8_t i2c_address = 0x45;
+    int alert_pin = 6;
+
+    float temp_hi_set_limit = 37.0;
+    float temp_hi_clear_limit = 35.0;
+    float temp_lo_set_limit = 29.0;
+    float temp_lo_clear_limit = 31.0;
+    float hum_hi_set_limit = 85.0;
+    float hum_hi_clear_limit = 80.0;
+    float hum_lo_set_limit = 65.0;
+    float hum_lo_clear_limit = 70.0;
+};
+
+bool sht30_init(const SHT30_CONFIG& config = SHT30_CONFIG());
+
+bool sht30_fetch_data(float& temp, float& hum);
+
+bool sht30_is_alert_active();
+
+bool sht30_clear_alerts();
+
+uint8_t sht30_get_alert_cause(float currentTemp, float currentHum);
+
+bool sht30_stop_alerts();
+
+#endif // SHT30D_MANAGER_H
