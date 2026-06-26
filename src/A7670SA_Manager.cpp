@@ -1,5 +1,7 @@
 #include "A7670SA_Manager.h"
 #include "config.h"
+#include <time.h>
+#include <sys/time.h>
 
 A7670SA_Manager::A7670SA_Manager(HardwareSerial& serial, int pwrKey, int rx, int tx) {
     gsmSerial = &serial;
@@ -97,6 +99,7 @@ void A7670SA_Manager::powerOn() {
     
     sendCustomAT("AT", 1000); // Sync baud
     sendCustomAT("ATE0", 1000); // Disable echo
+    sendCustomAT("AT+CTZU=1", 1000); // Enable automatic time zone and time update via NITZ
     
     // Configure PDP Context 1 with APN
     #ifdef GSM_APN
@@ -379,4 +382,78 @@ bool A7670SA_Manager::sendHTTPPost(const String& url, const String& headers, con
 
     sendCustomAT("AT+HTTPTERM", 1000);
     return success;
+}
+
+bool A7670SA_Manager::syncSystemTimeWithNetwork() {
+    String res = sendCustomAT("AT+CCLK?", 2000, true);
+    int cclkPos = res.indexOf("+CCLK:");
+    if (cclkPos == -1) return false;
+    
+    int commaPos = res.indexOf(',', cclkPos);
+    if (commaPos == -1) return false;
+    
+    // Check if we have enough characters before and after the comma
+    if (commaPos - 8 < 0 || commaPos + 9 >= res.length()) {
+        return false;
+    }
+    
+    int year = res.substring(commaPos - 8, commaPos - 6).toInt() + 2000;
+    int month = res.substring(commaPos - 5, commaPos - 3).toInt();
+    int day = res.substring(commaPos - 2, commaPos).toInt();
+    int hour = res.substring(commaPos + 1, commaPos + 3).toInt();
+    int minute = res.substring(commaPos + 4, commaPos + 6).toInt();
+    int second = res.substring(commaPos + 7, commaPos + 9).toInt();
+    
+    // Validate parsing ranges (ensure year is at least 2026, matching current timeline)
+    if (year < 2026 || month < 1 || month > 12 || day < 1 || day > 31 || 
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+        Serial.println("[TimeSync] Parse validation failed (invalid network clock).");
+        return false;
+    }
+    
+    int tz_offset = 0;
+    char tz_sign = '+';
+    // Check if timezone offset is available after the seconds
+    if (commaPos + 12 < res.length()) {
+        char possibleSign = res.charAt(commaPos + 9);
+        if (possibleSign == '+' || possibleSign == '-') {
+            tz_sign = possibleSign;
+            String tzStr = res.substring(commaPos + 10, commaPos + 12);
+            // Verify that tzStr is numeric
+            if (tzStr.charAt(0) >= '0' && tzStr.charAt(0) <= '9' && tzStr.charAt(1) >= '0' && tzStr.charAt(1) <= '9') {
+                tz_offset = tzStr.toInt();
+            }
+        }
+    }
+    
+    // Calculate UTC Epoch manually
+    long year_val = year;
+    long mon_val = month;
+    if (mon_val <= 2) {
+        mon_val += 12;
+        year_val -= 1;
+    }
+    long days = (365 * year_val) + (year_val / 4) - (year_val / 100) + (year_val / 400) + (306 * (mon_val + 1) / 10) + day - 719469;
+    time_t epoch = days * 86400 + hour * 3600 + minute * 60 + second;
+
+    long offset_seconds = (long)tz_offset * 15 * 60;
+    if (tz_sign == '+') {
+        epoch -= offset_seconds;
+    } else if (tz_sign == '-') {
+        epoch += offset_seconds;
+    }
+    
+    // Set ESP32 system time
+    struct timeval tv;
+    tv.tv_sec = epoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, NULL);
+    
+    char utc_buf[32];
+    struct tm utc_tm;
+    gmtime_r(&epoch, &utc_tm);
+    strftime(utc_buf, sizeof(utc_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+    Serial.printf("[TimeSync] Synchronized system clock to UTC: %s (Epoch: %ld)\n", utc_buf, (long)epoch);
+    
+    return true;
 }

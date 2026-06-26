@@ -37,6 +37,8 @@ StateManager::StateManager(const SystemConfig& cfg, A7670SA_Manager& gsmInstance
     lastSampleTime = 0;
     lastUploadTime = 0;
     lastAlertTriggerTime = 0;
+    sampleTimeMillis = 0;
+    sampleTimeUTC = "";
 }
 
 void StateManager::begin(const SystemConfig& cfg) {
@@ -141,8 +143,7 @@ void StateManager::doInit() {
     // 2. Initialize OLED if enabled
     if (config.enableOLED) {
         oled_init();
-        oled_clear();
-        oled_print_text("CargoSafe System", 12, 16);
+        oled_draw_boot_screen();
     }
     
     // 3. Initialize SHT30
@@ -184,6 +185,10 @@ void StateManager::doPoll() {
             return;
         }
     }
+    
+    // Capture the exact moment of sampling
+    sampleTimeMillis = millis();
+    sampleTimeUTC = getUTCFormattedTime(getSampleUTCEpoch(sampleTimeMillis));
     
     Serial.println("[FSM] Entering STATE_POLL");
     
@@ -292,7 +297,7 @@ void StateManager::doLog() {
     Serial.println("[FSM] Entering STATE_LOG_DATA");
     
     if (config.enableSDLogging && sdInitialized) {
-        sd_log_data("/sensor_log.csv", temp, hum, ax, ay, az, lat, lon, alertState);
+        sd_log_data("/sensor_log.csv", sampleTimeUTC, temp, hum, ax, ay, az, lat, lon, alertState);
     }
     
     // State transition logic based on mode configurations
@@ -346,6 +351,14 @@ void StateManager::doCommunicate() {
         }
     }
     
+    // Sync system clock if connected to network
+    if (gsmInitialized && gsm->isNetworkConnected()) {
+        if (gsm->syncSystemTimeWithNetwork()) {
+            sampleTimeUTC = getUTCFormattedTime(getSampleUTCEpoch(sampleTimeMillis));
+            Serial.printf("[FSM] Adjusted sample UTC time to: %s\n", sampleTimeUTC.c_str());
+        }
+    }
+    
     // If GSM is initialized, retrieve GPS location first before sending
     if (gsmInitialized) {
         String currentLat = "0.0";
@@ -366,6 +379,7 @@ void StateManager::doCommunicate() {
     if (gsmInitialized && gsm->isNetworkConnected()) {
         // Construct standard JSON payload
         String payload = buildJSONPayload(
+            sampleTimeUTC,
             temp, hum, ax, ay, az, 
             vibration, tilt, 
             lat, lon, 
@@ -388,9 +402,13 @@ void StateManager::doCommunicate() {
     
     // Shut down cellular transceivers in Large Interval Mode before sleep
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
-        gsm->powerOffGPS();
-        gsm->powerOff();
-        gsmInitialized = false;
+        if (config.samplingIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { // Only power off if the next sample is more than 5 minutes away
+            Serial.println("[FSM] Powering off GSM module for deep sleep.");    
+            gsm->powerOffGPS();
+            gsm->powerOff();
+            gsmInitialized = false;
+
+        }
         currentState = SystemState::STATE_SLEEP_PREPARE;
     } else {
         lastSampleTime = millis();

@@ -49,7 +49,7 @@
 
 
 // --- NETWORK CONNECTIVITY ---
-#define SERVER_URL "https://webhook.site/fb70e66c-b295-4ff0-a962-f538161000f9"
+#define SERVER_URL "https://webhook.site/0256b2b4-d5cc-4738-8dee-8993f52b2575"
 #define DEVICE_ID "Your_Device_ID_Here"
 #define API_KEY "Your_API_Key_Here"
 #define MOBILE_NUMBER "+94771234567"
@@ -66,4 +66,7 @@
 #define ALERT_FREEFALL     (1 << 5) // 0x20
 #define ALERT_TILT         (1 << 6) // 0x40
 
+// --- Time interval ranges ---
+#define MIN_LONG_INTERVAL_MS 1000
+#define GSM_POWER_OFF_THRESHOLD_MS 300000 // 5 minutes
 #endif // CONFIG_H

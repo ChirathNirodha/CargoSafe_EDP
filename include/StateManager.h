@@ -69,6 +69,8 @@ private:
     unsigned long lastSampleTime;
     unsigned long lastUploadTime;
     unsigned long lastAlertTriggerTime;
+    unsigned long sampleTimeMillis;
+    String sampleTimeUTC;
 
     // Internal FSM action methods
     void doInit();

@@ -19,6 +19,11 @@ enum class OLED_Page {
 bool oled_init();
 
 /**
+ * @brief Draws a premium CargoSafe brand logo and details on boot.
+ */
+void oled_draw_boot_screen();
+
+/**
  * @brief Clears the display screen.
  */
 void oled_clear();

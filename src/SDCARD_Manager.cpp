@@ -94,13 +94,13 @@ bool sd_delete_file(const char* filepath) {
     }
 }
 
-bool sd_log_data(const char* filepath, float temp, float hum, float ax, float ay, float az, const String& lat, const String& lon, uint8_t alertFlags) {
+bool sd_log_data(const char* filepath, const String& utcTime, float temp, float hum, float ax, float ay, float az, const String& lat, const String& lon, uint8_t alertFlags) {
     if (!filepath) return false;
     
     // If file doesn't exist, create it and write the CSV header
     if (!SD.exists(filepath)) {
         Serial.printf("[SD] %s does not exist. Creating and writing header...\n", filepath);
-        if (!sd_write_file(filepath, "Timestamp_MS,Temperature_C,Humidity_Percent,Accel_X,Accel_Y,Accel_Z,Latitude,Longitude,Alert_Flags,Shock_Active,Freefall_Active,Tilt_Active\n")) {
+        if (!sd_write_file(filepath, "UTC_Time,Timestamp_MS,Temperature_C,Humidity_Percent,Accel_X,Accel_Y,Accel_Z,Latitude,Longitude,Alert_Flags,Shock_Active,Freefall_Active,Tilt_Active\n")) {
             return false;
         }
     }
@@ -109,10 +109,10 @@ bool sd_log_data(const char* filepath, float temp, float hum, float ax, float ay
     bool freefallActive = (alertFlags & ALERT_FREEFALL) != 0;
     bool tiltActive = (alertFlags & ALERT_TILT) != 0;
     
-    // Format the log line (timestamp_ms, temp, hum, ax, ay, az, lat, lon, alertFlags, shockActive, freefallActive, tiltActive)
+    // Format the log line (utcTime, timestamp_ms, temp, hum, ax, ay, az, lat, lon, alertFlags, shockActive, freefallActive, tiltActive)
     char buffer[256];
-    snprintf(buffer, sizeof(buffer), "%lu,%.2f,%.2f,%.3f,%.3f,%.3f,%s,%s,%d,%d,%d,%d\n", 
-             millis(), temp, hum, ax, ay, az, lat.c_str(), lon.c_str(), alertFlags, shockActive ? 1 : 0, freefallActive ? 1 : 0, tiltActive ? 1 : 0);
+    snprintf(buffer, sizeof(buffer), "%s,%lu,%.2f,%.2f,%.3f,%.3f,%.3f,%s,%s,%d,%d,%d,%d\n", 
+             utcTime.c_str(), millis(), temp, hum, ax, ay, az, lat.c_str(), lon.c_str(), alertFlags, shockActive ? 1 : 0, freefallActive ? 1 : 0, tiltActive ? 1 : 0);
     
     return sd_append_file(filepath, buffer);
 }

@@ -36,6 +36,9 @@ public:
     // Communications
     bool sendSMS(const String& number, const String& text);
     bool sendHTTPPost(const String& url, const String& headers, const String& jsonData);
+    
+    // Time Synchronization
+    bool syncSystemTimeWithNetwork();
 };
 
 #endif // A7670SA_MANAGER_H

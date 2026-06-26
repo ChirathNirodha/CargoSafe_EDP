@@ -4,11 +4,15 @@
 #include "ADXL345_Manager.h"
 #include "utility.h"
 
+#include <time.h>
+#include <sys/time.h>
+
 // Helper to construct the standardized JSON telemetry payload
-String buildJSONPayload(float temp, float hum, float sx, float sy, float sz, float vibration, float tilt, String lat, String lon, uint8_t alertState) {
+String buildJSONPayload(const String& utcTime, float temp, float hum, float sx, float sy, float sz, float vibration, float tilt, String lat, String lon, uint8_t alertState) {
     String json = "{\n";
     json += "  \"device_id\": \"" + String(DEVICE_ID) + "\",\n";
     json += "  \"api_key\": \"" + String(API_KEY) + "\",\n";
+    json += "  \"timestamp\": \"" + utcTime + "\",\n";
     json += "  \"temp\": " + String(temp, 2) + ",\n";
     json += "  \"hum\": " + String(hum, 2) + ",\n";
     json += "  \"shock_x\": " + String(sx, 3) + ",\n";
@@ -53,6 +57,24 @@ String buildJSONPayload(float temp, float hum, float sx, float sy, float sz, flo
     json += "]\n";
     json += "}";
     return json;
+}
+
+// Helper to format a Unix epoch timestamp as an ISO 8601 UTC string
+String getUTCFormattedTime(time_t epoch) {
+    struct tm timeinfo;
+    gmtime_r(&epoch, &timeinfo);
+    char buffer[25];
+    // ISO 8601 extended format: YYYY-MM-DDTHH:MM:SSZ
+    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+    return String(buffer);
+}
+
+// Helper to calculate the sampling Unix epoch from the monotonic millis timestamp
+time_t getSampleUTCEpoch(unsigned long sampleMillis) {
+    time_t now;
+    time(&now);
+    unsigned long elapsed = millis() - sampleMillis;
+    return now - (elapsed / 1000);
 }
 
 

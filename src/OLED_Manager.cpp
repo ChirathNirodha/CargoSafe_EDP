@@ -35,6 +35,41 @@ bool oled_init() {
     return true;
 }
 
+void oled_draw_boot_screen() {
+    display.clearDisplay();
+    
+    // 1. Draw outer double frame border for a premium logistics look
+    display.drawRect(0, 0, 128, 64, SSD1306_WHITE);
+    display.drawRect(2, 2, 124, 60, SSD1306_WHITE);
+    
+    // 2. Draw Shield Logo representing security/safety
+    display.drawLine(64, 6, 76, 9, SSD1306_WHITE);
+    display.drawLine(76, 9, 76, 18, SSD1306_WHITE);
+    display.drawLine(76, 18, 64, 26, SSD1306_WHITE);
+    display.drawLine(64, 26, 52, 18, SSD1306_WHITE);
+    display.drawLine(52, 18, 52, 9, SSD1306_WHITE);
+    display.drawLine(52, 9, 64, 6, SSD1306_WHITE);
+    
+    // 3. Draw Cargo Box inside shield representing cargo tracking
+    display.drawRect(59, 12, 11, 8, SSD1306_WHITE);
+    display.drawLine(64, 12, 64, 19, SSD1306_WHITE); // door slit
+    
+    // 4. Draw Title "CargoSafe" (size 2)
+    display.setTextSize(2);
+    display.setTextColor(SSD1306_WHITE);
+    // Centered title: each size 2 char is 12px wide. 9 chars * 12px = 108px. Margin = (128 - 108)/2 = 10px.
+    display.setCursor(10, 31);
+    display.print(F("CargoSafe"));
+    
+    // 5. Draw Subtitle (size 1)
+    display.setTextSize(1);
+    // Centered subtitle: each size 1 char is 6px wide. 11 chars * 6px = 66px. Margin = (128 - 66)/2 = 31px.
+    display.setCursor(31, 49);
+    display.print(F("IoT GATEWAY"));
+    
+    display.display();
+}
+
 void oled_clear() {
     display.clearDisplay();
     display.display();

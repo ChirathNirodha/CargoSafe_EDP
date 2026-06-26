@@ -50,6 +50,7 @@ bool sd_delete_file(const char* filepath);
  *        If the file doesn't exist, it automatically creates it and writes the header:
  *        "Timestamp_MS,Temperature_C,Humidity_Percent,Accel_X,Accel_Y,Accel_Z,Latitude,Longitude,Alert_Flags,Shock_Active,Freefall_Active,Tilt_Active"
  * @param filepath The absolute path to the CSV log file.
+ * @param utcTime The UTC formatted timestamp.
  * @param temp Temperature value.
  * @param hum Humidity value.
  * @param ax X-axis acceleration.
@@ -60,7 +61,7 @@ bool sd_delete_file(const char* filepath);
  * @param alertFlags Byte representing active alert flags (unified alertState).
  * @return true if logging succeeded, false otherwise.
  */
-bool sd_log_data(const char* filepath, float temp, float hum, float ax, float ay, float az, const String& lat, const String& lon, uint8_t alertFlags);
+bool sd_log_data(const char* filepath, const String& utcTime, float temp, float hum, float ax, float ay, float az, const String& lat, const String& lon, uint8_t alertFlags);
 
 /**
  * @brief Prints the contents of a file on the SD card to the Serial output.
