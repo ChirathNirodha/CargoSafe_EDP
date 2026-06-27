@@ -74,51 +74,45 @@ bool sht30_clear_alerts() {
     return true;
 }
 
-uint8_t sht30_get_alert_cause(float currentTemp, float currentHum) {
+uint16_t sht30_get_status_register() {
     Wire.beginTransmission(sht30_i2c_address);
     Wire.write(0xF3); // Read Status Command MSB
     Wire.write(0x2D); // Read Status Command LSB
     if (Wire.endTransmission() != 0) {
-        return SHT30_ALERT_NONE;
+        return 0;
     }
     
     if (Wire.requestFrom((uint8_t)sht30_i2c_address, (uint8_t)3) != 3) {
-        return SHT30_ALERT_NONE;
+        return 0;
     }
     
     uint8_t msb = Wire.read();
     uint8_t lsb = Wire.read();
-    uint8_t crc = Wire.read(); // Ignore CRC
+    Wire.read(); // Ignore CRC
     
-    uint16_t status = (msb << 8) | lsb;
+    return (msb << 8) | lsb;
+}
+
+uint8_t sht30_get_alert_cause(float currentTemp, float currentHum, const SHT30_CONFIG& config) {
     uint8_t cause = SHT30_ALERT_NONE;
     
-    bool tempAlert = (status & (1 << 10)) != 0;
-    bool humAlert = (status & (1 << 11)) != 0;
-    
-    if (tempAlert) {
-        // Note: Threshold boundaries are stored in register, but since we cannot read them
-        // easily, we compare with our static expectation for reporting.
-        // For strict decoupling, we assume the high/low defaults.
-        if (currentTemp >= 35.0f) {
-            cause |= SHT30_ALERT_TEMP_HI;
-        } else if (currentTemp <= 31.0f) {
-            cause |= SHT30_ALERT_TEMP_LO;
-        }
+    // Direct value comparison to bypass early startup status register read glitches
+    if (currentTemp >= config.temp_hi_set_limit) {
+        cause |= SHT30_ALERT_TEMP_HI;
+    } else if (currentTemp <= config.temp_lo_set_limit) {
+        cause |= SHT30_ALERT_TEMP_LO;
     }
     
-    if (humAlert) {
-        if (currentHum >= 80.0f) {
-            cause |= SHT30_ALERT_HUM_HI;
-        } else if (currentHum <= 70.0f) {
-            cause |= SHT30_ALERT_HUM_LO;
-        }
+    if (currentHum >= config.hum_hi_set_limit) {
+        cause |= SHT30_ALERT_HUM_HI;
+    } else if (currentHum <= config.hum_lo_set_limit) {
+        cause |= SHT30_ALERT_HUM_LO;
     }
     
     return cause;
 }
 
-bool sht30_stop_alerts() {
+bool sht30_soft_reset() {
     Wire.beginTransmission(sht30_i2c_address);
     Wire.write(0x30); // Break command MSB
     Wire.write(0x93); // Break command LSB

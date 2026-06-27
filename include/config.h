@@ -10,13 +10,13 @@
 #define I2C_SCL_PIN 9
 
 // LED Pin
-#define LED_PIN 21
+#define LED_PIN 48
 
 // SHT Alerts
 #define SHT_ALERT_PIN 6
 
 // Push button
-#define PUSH_BUTTON_PIN 48
+#define PUSH_BUTTON_PIN 21
 
 // SPI Bus Pins (SD Card)
 #define SPI_CS_PIN   10
@@ -49,7 +49,7 @@
 
 
 // --- NETWORK CONNECTIVITY ---
-#define SERVER_URL "https://webhook.site/0256b2b4-d5cc-4738-8dee-8993f52b2575"
+#define SERVER_URL "https://webhook.site/2933dece-69e7-4968-92de-fc2809b20061"
 #define DEVICE_ID "Your_Device_ID_Here"
 #define API_KEY "Your_API_Key_Here"
 #define MOBILE_NUMBER "+94771234567"
@@ -68,5 +68,7 @@
 
 // --- Time interval ranges ---
 #define MIN_LONG_INTERVAL_MS 1000
-#define GSM_POWER_OFF_THRESHOLD_MS 300000 // 5 minutes
+#define GSM_POWER_OFF_THRESHOLD_MS 300000 // Should power off GSM if next sample is more than 5 minutes away
+#define GSM_SLEEP_THRESHOLD_MS 60000 // Should sleep if next sample is more than 1 minute away
+#define SCREEN_TIMEOUT_MS 30000 // OLED display timeout after 30 seconds of inactivity
 #endif // CONFIG_H

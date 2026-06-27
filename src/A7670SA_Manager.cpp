@@ -13,6 +13,11 @@ A7670SA_Manager::A7670SA_Manager(HardwareSerial& serial, int pwrKey, int rx, int
 void A7670SA_Manager::begin(long baudRate) {
     pinMode(pwrKeyPin, OUTPUT);
     digitalWrite(pwrKeyPin, LOW); // Gate LOW = MOSFET OFF = PWRKEY HIGH
+    
+    // Configure cellular DTR sleep pin as output and set LOW (active awake) by default
+    pinMode(GSM_SLEEP_PIN, OUTPUT);
+    digitalWrite(GSM_SLEEP_PIN, LOW);
+    
     gsmSerial->begin(baudRate, SERIAL_8N1, rxPin, txPin);
 }
 
@@ -59,7 +64,7 @@ String A7670SA_Manager::sendCustomAT(const String& cmd, unsigned long timeout, b
             response += c;
         }
         
-        delay(1); // Yield to FreeRTOS to prevent Watchdog resets
+        vTaskDelay(pdMS_TO_TICKS(1)); // Yield to FreeRTOS to prevent Watchdog resets
         
         if (expectedTermination.length() > 0) {
             if (response.indexOf(expectedTermination) != -1 || response.indexOf("ERROR") != -1) {
@@ -80,28 +85,54 @@ String A7670SA_Manager::sendCustomAT(const String& cmd, unsigned long timeout, b
 }
 
 void A7670SA_Manager::powerOn() {
-    Serial.println(F("Powering on A7670SA..."));
-    digitalWrite(pwrKeyPin, LOW);
-    delay(200);
+    Serial.println(F("[GSM] Checking if A7670SA is already awake..."));
     
-    digitalWrite(pwrKeyPin, HIGH);
-    delay(1000); 
-    digitalWrite(pwrKeyPin, LOW);
-    
-    // RTOS-safe delay that flushes the serial buffer to prevent overflows
-    unsigned long bootWait = millis();
-    while (millis() - bootWait < 10000) {
-        while (gsmSerial->available()) {
-            gsmSerial->read(); // Read and discard boot messages
+    // 1. Try to communicate with the modem first
+    bool alreadyOn = false;
+    for (int i = 0; i < 3; i++) {
+        String res = sendCustomAT("AT", 500);
+        if (res.indexOf("OK") != -1) {
+            alreadyOn = true;
+            break;
         }
-        delay(10); 
+        delay(100);
     }
     
-    sendCustomAT("AT", 1000); // Sync baud
-    sendCustomAT("ATE0", 1000); // Disable echo
-    sendCustomAT("AT+CTZU=1", 1000); // Enable automatic time zone and time update via NITZ
+    if (alreadyOn) {
+        Serial.println(F("[GSM] A7670SA is already ON. Skipping PWRKEY toggle."));
+    } else {
+        Serial.println(F("[GSM] A7670SA is OFF. Toggling PWRKEY to turn ON..."));
+        
+        digitalWrite(pwrKeyPin, LOW);
+        delay(200);
+        digitalWrite(pwrKeyPin, HIGH);
+        delay(1000); // 1-second pulse to toggle power
+        digitalWrite(pwrKeyPin, LOW);
+        
+        // Wait up to 10 seconds for the modem to boot, checking AT responsiveness periodically
+        unsigned long bootStart = millis();
+        bool bootSuccess = false;
+        while (millis() - bootStart < 10000) {
+            String res = sendCustomAT("AT", 500);
+            if (res.indexOf("OK") != -1) {
+                bootSuccess = true;
+                break;
+            }
+            delay(500);
+        }
+        
+        if (bootSuccess) {
+            Serial.println(F("[GSM] A7670SA booted successfully."));
+        } else {
+            Serial.println(F("[GSM Warning] No response from A7670SA after PWRKEY toggle."));
+        }
+    }
     
-    // Configure PDP Context 1 with APN
+    // Perform standard configuration
+    sendCustomAT("ATE0", 1000); // Disable echo
+    sendCustomAT("AT+CFUN=1", 2000); // RF ON
+    sendCustomAT("AT+CTZU=1", 1000); // NITZ Auto-time
+    
     #ifdef GSM_APN
     String apnCmd = "AT+CGDCONT=1,\"IP\",\"" + String(GSM_APN) + "\"";
     sendCustomAT(apnCmd, 2000);
@@ -121,14 +152,26 @@ void A7670SA_Manager::powerOff() {
 }
 
 bool A7670SA_Manager::setSleepMode(bool enable) {
-    String cmd = enable ? "AT+CSCLK=2" : "AT+CSCLK=0";
-    String res = sendCustomAT(cmd, 1000);
-    return res.indexOf("OK") != -1;
+    if (enable) {
+        // Going to sleep: send command first, then set sleep pin HIGH
+        String res = sendCustomAT("AT+CSCLK=1", 1000);
+        if (res.indexOf("OK") != -1) {
+            digitalWrite(GSM_SLEEP_PIN, HIGH); // Drive high to drop current
+            return true;
+        }
+    } else {
+        // Waking up: drive sleep pin LOW first to wake UART, delay, then configure
+        digitalWrite(GSM_SLEEP_PIN, LOW);  // Drive low to stay awake
+        delay(50);                         // Stabilization window for UART interface to wake
+        String res = sendCustomAT("AT+CSCLK=0", 1000);
+        return (res.indexOf("OK") != -1);
+    }
+    return false;
 }
 
 bool A7670SA_Manager::isNetworkConnected() {
     // Check AT+CREG? (Circuit Switched GSM/UMTS registration status)
-    String res = sendCustomAT("AT+CREG?", 2000, false);
+    String res = sendCustomAT("AT+CREG?", 2000, true);
     int pos = res.indexOf("+CREG: ");
     if (pos != -1) {
         int commaPos = res.indexOf(',', pos);
@@ -146,7 +189,7 @@ bool A7670SA_Manager::isNetworkConnected() {
     }
 
     // Check AT+CEREG? (EPS/LTE registration status)
-    res = sendCustomAT("AT+CEREG?", 2000, false);
+    res = sendCustomAT("AT+CEREG?", 2000, true);
     pos = res.indexOf("+CEREG: ");
     if (pos != -1) {
         int commaPos = res.indexOf(',', pos);
@@ -249,6 +292,7 @@ bool A7670SA_Manager::getTriangulationLocation(String& latitude, String& longitu
 bool A7670SA_Manager::sendSMS(const String& number, const String& text) {
     sendCustomAT("AT+CMGF=1", 1000); 
     
+    flushSerial(); // Flush serial buffer to prevent prompt detection glitches
     gsmSerial->print("AT+CMGS=\"");
     gsmSerial->print(number);
     gsmSerial->println("\"");
@@ -264,7 +308,7 @@ bool A7670SA_Manager::sendSMS(const String& number, const String& text) {
                 break;
             }
         }
-        delay(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
     
     if (!promptReady) return false;
@@ -281,7 +325,7 @@ bool A7670SA_Manager::sendSMS(const String& number, const String& text) {
             char c = gsmSerial->read();
             smsResponse += c;
         }
-        delay(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
         
         // Early exit on Success or Error
         if (smsResponse.indexOf("+CMGS:") != -1 || smsResponse.indexOf("OK\r\n") != -1) {
@@ -330,7 +374,7 @@ bool A7670SA_Manager::sendHTTPPost(const String& url, const String& headers, con
             readyToDownload = true;
             break;
         }
-        delay(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     if (!readyToDownload) {
@@ -355,7 +399,7 @@ bool A7670SA_Manager::sendHTTPPost(const String& url, const String& headers, con
             dataAccepted = true;
             break;
         }
-        delay(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
     
     if (!dataAccepted) {
@@ -426,15 +470,17 @@ bool A7670SA_Manager::syncSystemTimeWithNetwork() {
         }
     }
     
-    // Calculate UTC Epoch manually
-    long year_val = year;
-    long mon_val = month;
-    if (mon_val <= 2) {
-        mon_val += 12;
-        year_val -= 1;
-    }
-    long days = (365 * year_val) + (year_val / 4) - (year_val / 100) + (year_val / 400) + (306 * (mon_val + 1) / 10) + day - 719469;
-    time_t epoch = days * 86400 + hour * 3600 + minute * 60 + second;
+    // Convert components to UTC Epoch using the standard C library mktime()
+    struct tm tm_time;
+    tm_time.tm_year = year - 1900; // tm_year is years since 1900
+    tm_time.tm_mon  = month - 1;   // tm_mon is 0-11
+    tm_time.tm_mday = day;
+    tm_time.tm_hour = hour;
+    tm_time.tm_min  = minute;
+    tm_time.tm_sec  = second;
+    tm_time.tm_isdst = -1;         // Determine DST automatically
+    
+    time_t epoch = mktime(&tm_time);
 
     long offset_seconds = (long)tz_offset * 15 * 60;
     if (tz_sign == '+') {

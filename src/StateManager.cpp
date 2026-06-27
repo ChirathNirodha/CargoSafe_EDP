@@ -26,23 +26,51 @@ StateManager::StateManager(const SystemConfig& cfg, A7670SA_Manager& gsmInstance
     sdInitialized = false;
     adxlInitialized = false;
     shtInitialized = false;
+    netConnected = false;
+    signalStrength = 99;
     
     lat = "0.0";
     lon = "0.0";
     savedAdxlInterrupt = 0;
     savedShtStatus = 0;
-    buttonPressStartTime = 0;
-    buttonHandled = false;
     
     lastSampleTime = 0;
     lastUploadTime = 0;
     lastAlertTriggerTime = 0;
     sampleTimeMillis = 0;
     sampleTimeUTC = "";
+
+    xI2CMutex = NULL;
+    xGPSMutex = NULL;
+    xTelemetryQueue = NULL;
+    xAlertSemaphore = NULL;
+}
+
+void StateManager::validateAndCorrectConfig(SystemConfig& config) {
+    // 1. If Large Interval Mode (Deep Sleep) is selected, verify the sleep duration is long enough
+    // to complete a full active cycle. This requires at least GSM_SLEEP_THRESHOLD_MS (1 minute).
+    if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
+        if (config.uploadIntervalMs < GSM_SLEEP_THRESHOLD_MS) {
+            config.mode = SystemMode::MODE_CONTINUOUS;
+            Serial.printf("[FSM Warning] Upload interval (%d ms) is too short for Deep Sleep. Falling back to MODE_CONTINUOUS.\n", config.uploadIntervalMs);
+        }
+    }
+    
+    // 2. If Continuous Mode is selected, ensure the upload interval is always larger than the sampling interval.
+    if (config.mode == SystemMode::MODE_CONTINUOUS) {
+        if (config.uploadIntervalMs <= config.samplingIntervalMs) {
+            config.uploadIntervalMs = config.samplingIntervalMs * 10; // Default to 10x sampling rate
+            Serial.printf("[FSM Warning] Continuous Mode upload interval must be larger than sampling. Adjusted upload to %d ms.\n", config.uploadIntervalMs);
+        }
+    }
 }
 
 void StateManager::begin(const SystemConfig& cfg) {
     config = cfg;
+    
+    // Validate and correct any potential configuration errors in-place
+    validateAndCorrectConfig(config);
+    
     bootCount++;
     Serial.printf("[SYSTEM] Boot Count: %d\n", bootCount);
     
@@ -55,51 +83,50 @@ void StateManager::begin(const SystemConfig& cfg) {
     
     adxlConfig.i2c_address = ADXL345_I2C_ADDRESS;
 
-    // Transition to init state immediately
-    currentState = SystemState::STATE_INIT;
+    // Create RTOS synchronization primitives
+    xI2CMutex = xSemaphoreCreateMutex();
+    if (xI2CMutex == NULL) {
+        Serial.println("[ERROR] Failed to create I2C mutex.");
+    }
+
+    xGPSMutex = xSemaphoreCreateMutex();
+    if (xGPSMutex == NULL) {
+        Serial.println("[ERROR] Failed to create GPS mutex.");
+    }
+
+    xTelemetryQueue = xQueueCreate(10, sizeof(TelemetryData));
+    if (xTelemetryQueue == NULL) {
+        Serial.println("[ERROR] Failed to create telemetry queue.");
+    }
+
+    xAlertSemaphore = xSemaphoreCreateBinary();
+    if (xAlertSemaphore == NULL) {
+        Serial.println("[ERROR] Failed to create alert semaphore.");
+    }
+
+    // Initialize I2C bus and hardware peripherals for ALL modes
+    // This ensures that drivers are fully ready before any tasks start running.
+    doInit();
+
+    // Hybrid Architecture Check:
+    // If in Large Interval Mode, run a single sequential cycle and Deep Sleep.
+    // This avoids task startup overhead, prevents race conditions, and maximizes battery life.
+    if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
+        doPoll();
+        doLog();
+        doCommunicate();
+        doSleep(); // Enters deep sleep, execution stops here
+    } else {
+        // Spawn background tasks for simple and continuous active tracking modes
+        xTaskCreatePinnedToCore(vSensorSamplingTask, "SensorSamplingTask", 4096, this, 3, NULL, 1);
+        xTaskCreatePinnedToCore(vDataLoggingTask, "DataLoggingTask", 4096, this, 2, NULL, 1);
+        xTaskCreatePinnedToCore(vCellularTelemetryTask, "CellularTelemetryTask", 4096, this, 2, NULL, 0);
+        xTaskCreatePinnedToCore(vUserInterfaceTask, "UserInterfaceTask", 4096, this, 1, NULL, 0);
+    }
 }
 
 void StateManager::update() {
-    // 1. Monitor push button for long press (3 seconds -> Power Off)
-    bool currentButtonState = digitalRead(PUSH_BUTTON_PIN);
-    if (currentButtonState == LOW) {
-        if (buttonPressStartTime == 0) {
-            buttonPressStartTime = millis();
-            buttonHandled = false;
-        } else if (!buttonHandled && (millis() - buttonPressStartTime >= 3000)) {
-            buttonHandled = true;
-            Serial.println("[SYSTEM] Long press detected! Entering Power Off Mode...");
-            enterPowerOffMode();
-        }
-    } else {
-        if (buttonPressStartTime != 0 && !buttonHandled) {
-            unsigned long pressDuration = millis() - buttonPressStartTime;
-            if (pressDuration >= 50 && pressDuration < 3000) {
-                Serial.println("[Button] Short press detected.");
-            }
-        }
-        buttonPressStartTime = 0;
-        buttonHandled = false;
-    }
-
-    // 2. FSM Execution
-    switch (currentState) {
-        case SystemState::STATE_INIT:
-            doInit();
-            break;
-        case SystemState::STATE_POLL:
-            doPoll();
-            break;
-        case SystemState::STATE_LOG_DATA:
-            doLog();
-            break;
-        case SystemState::STATE_COMMUNICATE:
-            doCommunicate();
-            break;
-        case SystemState::STATE_SLEEP_PREPARE:
-            doSleep();
-            break;
-    }
+    // Left empty: System runs concurrently via FreeRTOS tasks.
 }
 
 void StateManager::doInit() {
@@ -119,35 +146,35 @@ void StateManager::doInit() {
         
         // 1. Check if ADXL345 triggered the wakeup
         if (ext1_status & (1ULL << ADXL_INT1_PIN)) {
-            savedAdxlInterrupt = adxl345_read_interrupt_source(&Wire, ADXL345_I2C_ADDRESS);
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                savedAdxlInterrupt = adxl345_read_interrupt_source(&Wire, ADXL345_I2C_ADDRESS);
+                xSemaphoreGive(xI2CMutex);
+            } 
             Serial.printf("[FSM] Wakeup caused by ADXL345. Saved early INT_SOURCE: 0x%02X\n", savedAdxlInterrupt);
         }
         
         // 2. Check if SHT30D triggered the wakeup
         if (ext1_status & (1ULL << SHT_ALERT_PIN)) {
             rtcShtAlertTriggered = true;
-            Wire.beginTransmission(SHT30_I2C_ADDRESS);
-            Wire.write(0xF3); // Read Status Command MSB
-            Wire.write(0x2D); // Read Status Command LSB
-            if (Wire.endTransmission() == 0 && Wire.requestFrom((uint8_t)SHT30_I2C_ADDRESS, (uint8_t)3) == 3) {
-                uint8_t msb = Wire.read();
-                uint8_t lsb = Wire.read();
-                Wire.read(); // CRC
-                savedShtStatus = (msb << 8) | lsb;
-                Serial.printf("[FSM] Wakeup caused by SHT30D. Saved early Status: 0x%04X\n", savedShtStatus);
-            }
+            Serial.println("[FSM] Wakeup caused by SHT30D Alert pin.");
         }
         rtcAlertTriggered = true;
     }
     
     // 2. Initialize OLED if enabled
     if (config.enableOLED) {
-        oled_init();
-        oled_draw_boot_screen();
+        if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            oled_init();
+            oled_draw_boot_screen();
+            xSemaphoreGive(xI2CMutex);
+        } 
     }
     
     // 3. Initialize SHT30
-    shtInitialized = sht30_init(shtConfig);
+    if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+        shtInitialized = sht30_init(shtConfig);
+        xSemaphoreGive(xI2CMutex);
+    }
     if (!shtInitialized) {
         Serial.println("[FSM Error] SHT30 Init Failed.");
     }
@@ -157,7 +184,10 @@ void StateManager::doInit() {
     adxlConfig.intEnable = 0x44; // Single_Tap (0x40) + Free_Fall (0x04)
     adxlConfig.intMap = 0x00;    // Route to INT1
     
-    adxlInitialized = adxl345_init(&Wire, adxlConfig);
+    if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+        adxlInitialized = adxl345_init(&Wire, adxlConfig);
+        xSemaphoreGive(xI2CMutex);
+    }
     if (!adxlInitialized) {
         Serial.println("[FSM Error] ADXL345 Init Failed.");
     }
@@ -180,70 +210,35 @@ void StateManager::doInit() {
 }
 
 void StateManager::doPoll() {
-    if (config.mode == SystemMode::MODE_SIMPLE) {
-        if (millis() - lastSampleTime < config.samplingIntervalMs) {
-            return;
-        }
-    }
-    
     // Capture the exact moment of sampling
     sampleTimeMillis = millis();
     sampleTimeUTC = getUTCFormattedTime(getSampleUTCEpoch(sampleTimeMillis));
+    
     
     Serial.println("[FSM] Entering STATE_POLL");
     
     // 1. Read SHT30 Temperature and Humidity
     if (shtInitialized) {
-        sht30_fetch_data(temp, hum);
+        if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            sht30_fetch_data(temp, hum);
+            xSemaphoreGive(xI2CMutex);
+        }
     }
     
     // 2. Read ADXL345 Acceleration, Tilt, and Vibration
     if (adxlInitialized) {
-        adxl345_read_accel(ax, ay, az);
-        tilt = adxl345_calculate_tilt(ax, ay, az);
-        
-        // Measure vibration dynamically
-        vibration = adxl345_measure_vibration(&Wire, adxlConfig.i2c_address);
+        if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            adxl345_read_accel(ax, ay, az);
+            vibration = adxl345_measure_vibration(&Wire, adxlConfig.i2c_address);
+            xSemaphoreGive(xI2CMutex);
+        }
+        tilt = adxl345_calculate_tilt(ax, ay, az);        
     }
     
     // 3. Determine active alerts (utilizing cached interrupt on wakeup to prevent driver reset clearing)
     alertState = ALERT_NONE;
     if (shtInitialized) {
-        uint16_t status = 0;
-        if (savedShtStatus != 0) {
-            status = savedShtStatus;
-            savedShtStatus = 0; // Clear cached register after reading
-            Serial.printf("[FSM] Using saved early SHT30D status: 0x%04X\n", status);
-        } else {
-            Wire.beginTransmission(SHT30_I2C_ADDRESS);
-            Wire.write(0xF3); // Read Status Command MSB
-            Wire.write(0x2D); // Read Status Command LSB
-            if (Wire.endTransmission() == 0 && Wire.requestFrom((uint8_t)SHT30_I2C_ADDRESS, (uint8_t)3) == 3) {
-                uint8_t msb = Wire.read();
-                uint8_t lsb = Wire.read();
-                Wire.read(); // CRC
-                status = (msb << 8) | lsb;
-            }
-        }
-        
-        if (status != 0) {
-            bool tempAlert = (status & (1 << 10)) != 0;
-            bool humAlert = (status & (1 << 11)) != 0;
-            if (tempAlert) {
-                if (temp >= shtConfig.temp_hi_set_limit) {
-                    alertState |= ALERT_TEMP_HI;
-                } else if (temp <= shtConfig.temp_lo_set_limit) {
-                    alertState |= ALERT_TEMP_LO;
-                }
-            }
-            if (humAlert) {
-                if (hum >= shtConfig.hum_hi_set_limit) {
-                    alertState |= ALERT_HUM_HI;
-                } else if (hum <= shtConfig.hum_lo_set_limit) {
-                    alertState |= ALERT_HUM_LO;
-                }
-            }
-        }
+        alertState |= sht30_get_alert_cause(temp, hum, shtConfig);
     }
     if (adxlInitialized) {
         uint8_t source = 0;
@@ -252,7 +247,10 @@ void StateManager::doPoll() {
             savedAdxlInterrupt = 0; // Clear cached interrupt after reading
             Serial.printf("[FSM] Using saved early ADXL interrupt source: 0x%02X\n", source);
         } else {
-            source = adxl345_read_interrupt_source(&Wire, adxlConfig.i2c_address);
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                source = adxl345_read_interrupt_source(&Wire, adxlConfig.i2c_address);
+                xSemaphoreGive(xI2CMutex);
+            }
         }
         
         if (source != 0 && source != 0xFF) {
@@ -281,13 +279,18 @@ void StateManager::doPoll() {
             }
         }
         
-        oled_update_display(
-            temp, hum, 
-            ax, ay, az, 
-            vibration, tilt, 
-            alertState, 
-            connected, "Cellular", csq
-        );
+        if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            oled_update_display(
+                temp, hum, 
+                ax, ay, az, 
+                vibration, tilt, 
+                alertState, 
+                connected, "Cellular", csq
+            );
+            xSemaphoreGive(xI2CMutex);
+        } else {
+            Serial.println("[ERROR] Failed to take I2C mutex for OLED update.");
+        }
     }
     
     currentState = SystemState::STATE_LOG_DATA;
@@ -296,33 +299,15 @@ void StateManager::doPoll() {
 void StateManager::doLog() {
     Serial.println("[FSM] Entering STATE_LOG_DATA");
     
+    // Read latitude and longitude in a thread-safe manner
+    String currentLat, currentLon;
+    readGPSThreadSafe(currentLat, currentLon);
     if (config.enableSDLogging && sdInitialized) {
-        sd_log_data("/sensor_log.csv", sampleTimeUTC, temp, hum, ax, ay, az, lat, lon, alertState);
+        sd_log_data("/sensor_log.csv", sampleTimeUTC, temp, hum, ax, ay, az, currentLat, currentLon, alertState);
     }
     
-    // State transition logic based on mode configurations
-    if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
-        // Large intervals always communicate and sleep on every cycle
-        currentState = SystemState::STATE_COMMUNICATE;
-    } else if (config.mode == SystemMode::MODE_SIMPLE) {
-        // Simple mode: check if it's time to upload periodic data
-        if (millis() - lastUploadTime >= config.uploadIntervalMs) {
-            currentState = SystemState::STATE_COMMUNICATE;
-        } else {
-            lastSampleTime = millis();
-            currentState = SystemState::STATE_POLL;
-        }
-    } else if (config.mode == SystemMode::MODE_CONTINUOUS) {
-        // Continuous mode: upload immediately on exceptions (shock/thermal/tilt alarms)
-        if (alertState != ALERT_NONE) {
-            currentState = SystemState::STATE_COMMUNICATE;
-            lastAlertTriggerTime = millis();
-        } else if (millis() - lastUploadTime >= config.uploadIntervalMs) {
-            currentState = SystemState::STATE_COMMUNICATE;
-        } else {
-            currentState = SystemState::STATE_SLEEP_PREPARE; // Enter light sleep until next sample
-        }
-    }
+    // Large intervals always communicate and sleep on every cycle
+    currentState = SystemState::STATE_COMMUNICATE;
 }
 
 void StateManager::doCommunicate() {
@@ -364,13 +349,11 @@ void StateManager::doCommunicate() {
         String currentLat = "0.0";
         String currentLon = "0.0";
         if (gsm->getGPSLocation(currentLat, currentLon)) {
-            lat = currentLat;
-            lon = currentLon;
-            Serial.printf("[FSM GPS] Location acquired: %s, %s\n", lat.c_str(), lon.c_str());
+            writeGPSThreadSafe(currentLat, currentLon);
+            Serial.printf("[FSM GPS] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
         } else if (gsm->getTriangulationLocation(currentLat, currentLon)) {
-            lat = currentLat;
-            lon = currentLon;
-            Serial.printf("[FSM Triangulation] Location acquired: %s, %s\n", lat.c_str(), lon.c_str());
+            writeGPSThreadSafe(currentLat, currentLon);
+            Serial.printf("[FSM Triangulation] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
         } else {
             Serial.println("[FSM Location] No fix obtained.");
         }
@@ -378,11 +361,13 @@ void StateManager::doCommunicate() {
     
     if (gsmInitialized && gsm->isNetworkConnected()) {
         // Construct standard JSON payload
+        String currentLat, currentLon;
+        readGPSThreadSafe(currentLat, currentLon);
         String payload = buildJSONPayload(
             sampleTimeUTC,
             temp, hum, ax, ay, az, 
             vibration, tilt, 
-            lat, lon, 
+            currentLat, currentLon, 
             alertState
         );
         
@@ -402,12 +387,11 @@ void StateManager::doCommunicate() {
     
     // Shut down cellular transceivers in Large Interval Mode before sleep
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
-        if (config.samplingIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { // Only power off if the next sample is more than 5 minutes away
+        if (config.uploadIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { // Only power off if the next sample is more than 5 minutes away
             Serial.println("[FSM] Powering off GSM module for deep sleep.");    
             gsm->powerOffGPS();
             gsm->powerOff();
             gsmInitialized = false;
-
         }
         currentState = SystemState::STATE_SLEEP_PREPARE;
     } else {
@@ -422,15 +406,31 @@ void StateManager::doSleep() {
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
         // Turn off OLED display if enabled
         if (config.enableOLED) {
-            oled_clear();
-            oled_set_sleep(true);
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                oled_clear();
+                oled_set_sleep(true);
+                xSemaphoreGive(xI2CMutex);
+            }
         }
         
-        // If SHT30 alert triggered wakeup, stop SHT30 alerts to clear the pin level and prevent loops
+        // If SHT30 alert triggered wakeup or we detected an SHT alert during this run,
+        // perform a hardware soft-reset on the SHT30 to clear the alert pin and prevent loops.
+        bool hasShtAlert = (alertState & (ALERT_TEMP_HI | ALERT_TEMP_LO | ALERT_HUM_HI | ALERT_HUM_LO)) != 0;
         if (rtcShtAlertTriggered) {
-            Serial.println("[FSM] SHT30 Alert wakeup detected. Stopping SHT30 alerts for this sleep cycle.");
-            sht30_stop_alerts();
+            Serial.println("[FSM] SHT30 Alert condition detected. Resetting sensor to clear ALERT pin latch.");
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                sht30_soft_reset();
+                xSemaphoreGive(xI2CMutex);
+            }
             rtcShtAlertTriggered = false; // Reset the flag
+        }
+        
+        // Clear any stale ADXL345 interrupts right before sleep to pull INT1 pin LOW and prevent loops
+        if (adxlInitialized) {
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                adxl345_read_interrupt_source(&Wire, adxlConfig.i2c_address);
+                xSemaphoreGive(xI2CMutex);
+            }
         }
         
         // Map wakeup pins and timer
@@ -463,19 +463,25 @@ void StateManager::doSleep() {
         esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
         if (wakeup_cause == ESP_SLEEP_WAKEUP_GPIO) {
             if (digitalRead(ADXL_INT1_PIN) == HIGH) {
-                savedAdxlInterrupt = adxl345_read_interrupt_source(&Wire, adxlConfig.i2c_address);
+                if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                    savedAdxlInterrupt = adxl345_read_interrupt_source(&Wire, adxlConfig.i2c_address);
+                    xSemaphoreGive(xI2CMutex);
+                }
                 Serial.printf("[FSM] Woken by ADXL345. Saved early INT_SOURCE: 0x%02X\n", savedAdxlInterrupt);
             }
             if (digitalRead(SHT_ALERT_PIN) == HIGH) {
-                Wire.beginTransmission(SHT30_I2C_ADDRESS);
-                Wire.write(0xF3);
-                Wire.write(0x2D);
-                if (Wire.endTransmission() == 0 && Wire.requestFrom((uint8_t)SHT30_I2C_ADDRESS, (uint8_t)3) == 3) {
-                    uint8_t msb = Wire.read();
-                    uint8_t lsb = Wire.read();
-                    Wire.read();
-                    savedShtStatus = (msb << 8) | lsb;
-                    Serial.printf("[FSM] Woken by SHT30D. Saved early Status: 0x%04X\n", savedShtStatus);
+                if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                    Wire.beginTransmission(SHT30_I2C_ADDRESS);
+                    Wire.write(0xF3);
+                    Wire.write(0x2D);
+                    if (Wire.endTransmission() == 0 && Wire.requestFrom((uint8_t)SHT30_I2C_ADDRESS, (uint8_t)3) == 3) {
+                        uint8_t msb = Wire.read();
+                        uint8_t lsb = Wire.read();
+                        Wire.read();
+                        savedShtStatus = (msb << 8) | lsb;
+                        Serial.printf("[FSM] Woken by SHT30D. Saved early Status: 0x%04X\n", savedShtStatus);
+                    }
+                    xSemaphoreGive(xI2CMutex);
                 }
             }
             if (digitalRead(PUSH_BUTTON_PIN) == LOW) {
@@ -493,21 +499,30 @@ void StateManager::configureDeepSleepWakeups() {
     // 1. Clear all previous wakeup sources
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     
-    // Initialize ADXL_INT1_PIN (GPIO 4) as RTC input with pull-down
-    rtc_gpio_init((gpio_num_t)ADXL_INT1_PIN);
-    rtc_gpio_set_direction((gpio_num_t)ADXL_INT1_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-    rtc_gpio_pulldown_en((gpio_num_t)ADXL_INT1_PIN);
-    rtc_gpio_pullup_dis((gpio_num_t)ADXL_INT1_PIN);
+    uint64_t ext1_bitmask = 0;
     
-    // Initialize SHT_ALERT_PIN (GPIO 6) as RTC input with pull-down
-    rtc_gpio_init((gpio_num_t)SHT_ALERT_PIN);
-    rtc_gpio_set_direction((gpio_num_t)SHT_ALERT_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-    rtc_gpio_pulldown_en((gpio_num_t)SHT_ALERT_PIN);
-    rtc_gpio_pullup_dis((gpio_num_t)SHT_ALERT_PIN);
+    // Configure ADXL345 interrupt pin only if initialized
+    if (adxlInitialized) {
+        rtc_gpio_init((gpio_num_t)ADXL_INT1_PIN);
+        rtc_gpio_set_direction((gpio_num_t)ADXL_INT1_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+        rtc_gpio_pulldown_en((gpio_num_t)ADXL_INT1_PIN);
+        rtc_gpio_pullup_dis((gpio_num_t)ADXL_INT1_PIN);
+        ext1_bitmask |= (1ULL << ADXL_INT1_PIN);
+    }
     
-    // 2. Enable ext1 wakeup for both ADXL INT1 (GPIO 4) and SHT Alert (GPIO 6) pins (both active high)
-    uint64_t ext1_bitmask = (1ULL << ADXL_INT1_PIN) | (1ULL << SHT_ALERT_PIN);
-    esp_sleep_enable_ext1_wakeup(ext1_bitmask, ESP_EXT1_WAKEUP_ANY_HIGH);
+    // Configure SHT30 alert pin only if initialized
+    if (shtInitialized) {
+        rtc_gpio_init((gpio_num_t)SHT_ALERT_PIN);
+        rtc_gpio_set_direction((gpio_num_t)SHT_ALERT_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+        rtc_gpio_pulldown_en((gpio_num_t)SHT_ALERT_PIN);
+        rtc_gpio_pullup_dis((gpio_num_t)SHT_ALERT_PIN);
+        ext1_bitmask |= (1ULL << SHT_ALERT_PIN);
+    }
+    
+    // 2. Enable ext1 wakeup if at least one sensor pin is active
+    if (ext1_bitmask != 0) {
+        esp_sleep_enable_ext1_wakeup(ext1_bitmask, ESP_EXT1_WAKEUP_ANY_HIGH);
+    }
     
     // 3. Enable timer wakeup based on configured upload interval
     uint64_t sleepTimeUs = (uint64_t)config.uploadIntervalMs * 1000;
@@ -517,60 +532,423 @@ void StateManager::configureDeepSleepWakeups() {
 void StateManager::enterPowerOffMode() {
     Serial.println("[FSM] Powering off components and disabling interrupts...");
     // 1. Put all components in lowest power state and turn off sensor interrupts
-        // 1. Turn off GSM module transceivers and GPS
-    if (gsmInitialized) {
-        gsm->powerOffGPS();
-        gsm->powerOff();
-        gsmInitialized = false;
-    }
+    // Power off GSM transceivers unconditionally
+    gsm->powerOffGPS();
+    gsm->powerOff();
+    gsmInitialized = false;
     
-        // 2. Disable SHT30D alert generator
-    sht30_stop_alerts();
-    
+    if (xI2CMutex != NULL && xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+        // 2. Disable SHT30D alert generator via soft-reset
+        sht30_soft_reset();
+        
         // 3. Disable ADXL345 hardware interrupts by writing 0x00 to REG_INT_ENABLE
-    if (adxlInitialized) {
-        Wire.beginTransmission(adxlConfig.i2c_address);
-        Wire.write(0x2E); // REG_INT_ENABLE register
-        Wire.write(0x00); // Clear all bits to disable interrupts
-        Wire.endTransmission();
-    }
-    
+        if (adxlInitialized) {
+            Wire.beginTransmission(adxlConfig.i2c_address);
+            Wire.write(0x2E); // REG_INT_ENABLE register
+            Wire.write(0x00); // Clear all bits to disable interrupts
+            Wire.endTransmission();
+        }
+        
         // 4. Turn off display message
-    if (config.enableOLED) {
-        oled_clear();
-        oled_print_text("SYSTEM POWER OFF", 15, 20);
-        oled_print_text("Press btn to wake", 12, 36);
-        delay(2000);
-        oled_clear();
-        oled_set_sleep(true);
+        if (config.enableOLED) {
+            oled_clear();
+            oled_print_text("SYSTEM POWER OFF", 15, 20);
+            oled_print_text("Press btn to wake", 12, 36);
+            delay(2000);
+            oled_clear();
+            oled_set_sleep(true);
+        }
+        xSemaphoreGive(xI2CMutex);
     }
     
-    // 2. Configure PUSH_BUTTON_PIN as the absolute ONLY wakeup source
+    // 2. Configure PUSH_BUTTON_PIN (GPIO 21) as the absolute ONLY wakeup source
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
     
-    // Since PUSH_BUTTON_PIN (GPIO 48) is not an RTC GPIO, we use light sleep for power off mode:
-    gpio_wakeup_enable((gpio_num_t)PUSH_BUTTON_PIN, GPIO_INTR_LOW_LEVEL);
-    esp_sleep_enable_gpio_wakeup();
+    // Configure ext0 wakeup: Wake up when PUSH_BUTTON_PIN goes LOW (0)
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)PUSH_BUTTON_PIN, 0);
     
-    Serial.println("[SYSTEM] Entering Power Off Sleep (Light Sleep).");
+    Serial.println("[SYSTEM] Entering Power Off Sleep (Deep Sleep).");
     Serial.flush();
     delay(100);
     
-    // Enter Light Sleep
-    esp_light_sleep_start();
-    
-    // Clean up wakeup configuration
-    gpio_wakeup_disable((gpio_num_t)PUSH_BUTTON_PIN);
-    
-    // Wake up: clear OLED sleep and restart/reinitialize
-    if (config.enableOLED) {
-        oled_set_sleep(false);
-        oled_clear();
-        oled_print_text("System waking...", 12, 16);
+    // Enter Deep Sleep (RAM is powered down, execution halts here)
+    esp_deep_sleep_start();
+}
+
+
+// RTOS Task Functions
+void StateManager::writeGPSThreadSafe(const String& newlat, const String& newlon) {
+   if (xGPSMutex != NULL) {
+        if (xSemaphoreTake(xGPSMutex, portMAX_DELAY) == pdTRUE) {
+            lat = newlat;
+            lon = newlon;
+            xSemaphoreGive(xGPSMutex);
+        }
     }
-    
-    Serial.println("[SYSTEM] Woken up from Power Off Sleep. Reinitializing...");
-    
-    // Call begin() to reconfigure pins and variables, then enter STATE_INIT
-    begin(config);
+}
+
+void StateManager::readGPSThreadSafe(String& outlat, String& outlon) {
+    outlat = "0.0";
+    outlon = "0.0";
+    if (xGPSMutex != NULL) {
+        if (xSemaphoreTake(xGPSMutex, portMAX_DELAY) == pdTRUE) {
+            outlat = lat;
+            outlon = lon;
+            xSemaphoreGive(xGPSMutex);
+        }
+    }
+}
+
+void StateManager::vSensorSamplingTask(void* pvParameters){
+    // Cast the void pointer back to StateManager class
+    StateManager* self = static_cast<StateManager*>(pvParameters);
+    // Now access all the memebers using "self->"
+
+    // Local variables to hold values within the task
+    float localTemp = 0.0f;
+    float localHum = 0.0f;
+    float localAx = 0.0f, localAy = 0.0f, localAz = 0.0f;
+    float localTilt = 0.0f;
+    float localVibration = 0.0f;   
+    uint8_t localAlertState = ALERT_NONE;
+
+    while (1) {
+        // 2. Periodic samling delay (Yields CPU to other tasks)
+        vTaskDelay(pdMS_TO_TICKS(self->config.samplingIntervalMs)); 
+
+        localAlertState = ALERT_NONE;
+
+        // 3. Lock I2C Mutexx and read SHT30 
+        if (self->shtInitialized && self->xI2CMutex != NULL) {
+            if (xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                // Data Acquisition from SHT30
+                sht30_fetch_data(localTemp, localHum);
+                
+                // Get alert cause from SHT30 and update localAlertState
+                localAlertState |= sht30_get_alert_cause(localTemp, localHum, self->shtConfig);
+
+                xSemaphoreGive(self->xI2CMutex);
+            }
+        }
+
+        // 4. Lock I2C Mutex and read ADXL345
+        if (self->adxlInitialized && self->xI2CMutex != NULL) {
+            if (xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                // Data Acquisition from ADXL345
+                adxl345_read_accel(localAx, localAy, localAz);
+                localVibration = adxl345_measure_vibration(&Wire, self->adxlConfig.i2c_address);
+                localTilt = adxl345_calculate_tilt(localAx, localAy, localAz);
+
+                // Check tilt threshold and update localAlertState
+                if (localTilt > self->adxlConfig.tiltThreshold) {
+                    localAlertState |= ALERT_TILT;
+                }
+
+                // Get alert cause from ADXL345 and update localAlertState
+                localAlertState |= adxl345_get_alert_cause(&Wire, self->adxlConfig.i2c_address);
+        
+                xSemaphoreGive(self->xI2CMutex);
+            }
+        }
+
+        // 5. Capture sampling timestamp in UTC format
+        unsigned long sampleTimeMillis = millis();
+        String sampleTimeUTC = getUTCFormattedTime(getSampleUTCEpoch(sampleTimeMillis));
+
+        // 6. Packagea data into TelemetryData struct and send to queue
+        TelemetryData telemetry = {
+            .temp = localTemp,
+            .hum = localHum,
+            .ax = localAx, .ay = localAy, .az = localAz,
+            .tilt = localTilt,
+            .vibration = localVibration,
+            .alertState = localAlertState,
+            .timestamp = sampleTimeUTC
+        };
+
+        if (self->xTelemetryQueue != NULL) {
+            xQueueSend(self->xTelemetryQueue, &telemetry, 0);
+        }
+
+        if (localAlertState != ALERT_NONE && self->xAlertSemaphore != NULL) {
+            xSemaphoreGive(self->xAlertSemaphore);
+        }
+
+        // 7. Update StateManager's member variables with the latest readings
+        self-> temp = localTemp;
+        self-> hum = localHum;
+        self-> ax = localAx;
+        self-> ay = localAy;
+        self-> az = localAz;
+        self-> tilt = localTilt;
+        self-> vibration = localVibration;
+        self-> alertState = localAlertState;
+        self-> sampleTimeMillis = sampleTimeMillis;
+        self-> sampleTimeUTC = sampleTimeUTC;
+
+    }
+
+}
+
+void StateManager::vDataLoggingTask(void* pvParameters) {
+    StateManager* self = static_cast<StateManager*>(pvParameters);
+    TelemetryData telemetry;
+
+    while (1) {
+        // Wait for telemetry data to be available in the queue
+        if (self->xTelemetryQueue != NULL && xQueueReceive(self->xTelemetryQueue, &telemetry, portMAX_DELAY) == pdTRUE) {
+            // Log data to SD card if enabled and initialized
+            if (self->config.enableSDLogging && self->sdInitialized) {
+                String currentLat, currentLon;
+                self->readGPSThreadSafe(currentLat, currentLon);
+                bool success = sd_log_data("/sensor_log.csv", telemetry.timestamp, telemetry.temp, telemetry.hum,
+                            telemetry.ax, telemetry.ay, telemetry.az,
+                            currentLat, currentLon, telemetry.alertState);
+                if (!success) {
+                    Serial.println("[DataLoggingTask Error] Failed to log data to SD card.");
+                }
+            }
+        }
+    }
+}
+
+void StateManager::vCellularTelemetryTask(void* pvParameters) {
+    StateManager* self = static_cast<StateManager*>(pvParameters);
+
+    while (1) {
+        // Block waiting for the Alert Semaphore OR the Upload Interval Timeout
+        // If xAlertSemaphore is given, it means an alert has been triggered and we should upload immediately
+        // If no alert is triggered, we wait for the upload interval to elapse before uploading the latest telemetry data
+        TickType_t xUploadTimeout = pdMS_TO_TICKS(self->config.uploadIntervalMs);
+
+        if (xSemaphoreTake(self->xAlertSemaphore, xUploadTimeout) == pdTRUE) {
+            Serial.println("[CommTask] Alert triggered. Preparing immediate upload.");
+        } else {
+            Serial.println("[CommTask] Upload interval elapsed. Preparing periodic upload.");
+        }
+
+        // Turn on the GSM if not turned on (for Large Interval Mode or recovery)
+        bool isModemOn = (self->gsm->sendCustomAT("AT", 500, false).indexOf("OK") != -1);
+
+        if (isModemOn){
+            Serial.println("[CommTask] GSM modem is already on. Checking sleep state...");
+            // Module can be either in sleep mode or fully on.
+            // Force to wake up from the sleep mode.
+            self->gsm->setSleepMode(false); // Wake up GSM from sleep mode
+        }
+        else {
+            Serial.println("[CommTask] GSM modem is off. Powering on...");
+            self->gsm->powerOn();
+            self->gsm->powerOnGPS(); 
+
+            if (self->gsm->sendCustomAT("AT", 500, false).indexOf("OK") == -1) {
+                Serial.println("[CommTask Error] Failed to power on GSM modem.");
+                continue; // Skip this upload cycle
+            }
+        }
+
+        self->gsmInitialized = true;
+
+        // Check Network Registration 
+        if (self->gsm->isNetworkConnected()) {
+            self->netConnected = true;
+            Serial.println("[CommTask] GSM is connected to the network.");
+            
+            // Read and cache CSQ signal strength
+            String csqRes = self->gsm->sendCustomAT("AT+CSQ", 500, false);
+            int pos = csqRes.indexOf("+CSQ: ");
+            if (pos != -1) {
+                self->signalStrength = csqRes.substring(pos + 6, csqRes.indexOf(',', pos)).toInt();
+            }
+        } else {
+            self->netConnected = false;
+            self->signalStrength = 99;
+            // Wait for network registration with a timeout of 20 seconds
+            Serial.println("[CommTask] GSM offline. Waiting up to 20s for network registration...");
+            unsigned long startNetWait = millis();
+            bool registered = false;
+            while (millis() - startNetWait < 20000) {
+                if (self->gsm->isNetworkConnected()) {
+                    registered = true;
+                    self->netConnected = true;
+                    Serial.println("[CommTask] GSM registered on network.");
+                    
+                    // Read and cache CSQ signal strength on successful registration
+                    String csqRes = self->gsm->sendCustomAT("AT+CSQ", 500, false);
+                    int pos = csqRes.indexOf("+CSQ: ");
+                    if (pos != -1) {
+                        self->signalStrength = csqRes.substring(pos + 6, csqRes.indexOf(',', pos)).toInt();
+                    }
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(1000)); // Delay for 1 second before checking again
+            }
+            if (!registered) {
+                Serial.println("[CommTask Error] GSM registration timeout. Cannot upload data.");
+                continue; // Skip this upload cycle
+            }
+        }
+
+        // Retrieve and sync UTC time with the network if GSM is connected
+        self->gsm->syncSystemTimeWithNetwork();
+
+        // Query GPS coordinates from modem and write them thread-safely
+        String currentLat = "0.0";
+        String currentLon = "0.0";
+        if (self->gsm->getGPSLocation(currentLat, currentLon)) {
+            self->writeGPSThreadSafe(currentLat, currentLon);
+            Serial.printf("[CommTask GPS] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
+        } else if (self->gsm->getTriangulationLocation(currentLat, currentLon)) {
+            self->writeGPSThreadSafe(currentLat, currentLon);
+            Serial.printf("[CommTask Triangulation] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
+        } else {
+            Serial.println("[CommTask GPS] No fix obtained.");
+        }
+
+        // Read the latest thread-safe coordinates
+        String localLat, localLon;
+        self->readGPSThreadSafe(localLat, localLon);
+
+        // Build JSON payload for the latest telemetry data
+        String payload = buildJSONPayload(
+            self->sampleTimeUTC,
+            self->temp, self->hum,
+            self->ax, self->ay, self->az,
+            self->vibration, self->tilt,
+            localLat, localLon,
+            self->alertState
+        );
+
+        // Send HTTP POST request to the server
+        Serial.println("[CommTask] Uploading HTTP Payload...");
+        bool success = self->gsm->sendHTTPPost(SERVER_URL, "", payload);
+        if (success) {
+            Serial.println("[CommTask] HTTP Upload Successful.");  
+            self->lastUploadTime = millis();
+        } else {
+            Serial.println("[CommTask Error] HTTP Upload Failed.");
+        }
+
+        if (self->config.mode == SystemMode::MODE_LARGE_INTERVAL){
+            if (self->config.samplingIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { 
+                // Only power off if the next sample is more than 5 minutes away
+                Serial.println("[CommTask] Powering off GSM module for deep sleep.");
+                self->gsm->powerOffGPS();
+                self->gsm->powerOff();
+                self->gsmInitialized = false;
+            }
+            else if (self->config.samplingIntervalMs > GSM_SLEEP_THRESHOLD_MS) { 
+                // If it is longer than the sleep threshold (e.g. 1 minute), put it to sleep
+                self->gsm->setSleepMode(true); // Put GSM into sleep mode
+                Serial.println("[CommTask] GSM module put into sleep mode to save power.");
+            }
+            else {
+                // If the next sample is very short, keep the GSM active and responsive
+                self->gsm->setSleepMode(false);
+                Serial.println("[CommTask] GSM module remains ON (active mode) for next sample.");
+            }
+        }
+    } 
+}
+
+void StateManager::vUserInterfaceTask(void* pvParameters) {
+    StateManager* self = static_cast<StateManager*>(pvParameters);
+
+    // Task-local persistent variables
+    unsigned long buttonPressStartTime = 0;
+    bool buttonHandled = false;
+    unsigned long lastOLEDUpdateTime = 0;
+    unsigned long lastInteractionTime = millis();
+    bool screenActive = true;
+
+    // Initial OLED status check
+    if (self->config.enableOLED && self->xI2CMutex != NULL) {
+        if (xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            oled_set_sleep(false);
+            oled_draw_boot_screen();
+            xSemaphoreGive(self->xI2CMutex);
+        }
+    }
+
+    while (1) {
+        unsigned long currentMillis = millis();
+
+        // --- 1. Emergency Wakeup: Turn screen ON if a hardware alert triggers ---
+        if (!screenActive && self->alertState != ALERT_NONE) {
+            screenActive = true;
+            lastInteractionTime = currentMillis; // Reset inactivity timer
+            if (self->xI2CMutex != NULL && xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                oled_set_sleep(false);
+                oled_clear();
+                xSemaphoreGive(self->xI2CMutex);
+            }
+            Serial.println("[UI Task] OLED awakened by active sensor alarm!");
+        }
+
+        // --- 2. Push Button Polling (GPIO 21) ---
+        // Temporarily forced to false to prevent GPIO 21 GND-leak from triggering auto-shutdown
+        // bool buttonPressed = (digitalRead(PUSH_BUTTON_PIN) == LOW);
+        bool buttonPressed = false;
+        if (buttonPressed) {
+            if (buttonPressStartTime == 0) {
+                buttonPressStartTime = currentMillis;
+                buttonHandled = false;
+            } else if (!buttonHandled && (currentMillis - buttonPressStartTime >= 3000)) {
+                Serial.println("[Button] Long press detected. Entering Power Off Mode.");
+                buttonHandled = true;
+                self->enterPowerOffMode();
+            }
+        } else {
+            // Button released
+            if (buttonPressStartTime != 0 && !buttonHandled) {
+                unsigned long pressDuration = currentMillis - buttonPressStartTime;
+                if (pressDuration >= 50) { // Debounce threshold
+                    lastInteractionTime = currentMillis;
+                    
+                    if (!screenActive) {
+                        // Wake display up from screen saver
+                        if (self->xI2CMutex != NULL && xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                            oled_set_sleep(false);
+                            oled_clear();
+                            xSemaphoreGive(self->xI2CMutex);
+                        }
+                        screenActive = true;
+                        Serial.println("[UI Task] Display awakened by button press.");
+                    }
+                }
+            }
+            buttonPressStartTime = 0;
+            buttonHandled = false;
+        }
+
+        // --- 3. OLED Display Timeout Handling ---
+        if (screenActive && (currentMillis - lastInteractionTime >= SCREEN_TIMEOUT_MS)) {
+            if (self->config.enableOLED && self->xI2CMutex != NULL) {
+                if (xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                    oled_clear();
+                    oled_set_sleep(true);
+                    xSemaphoreGive(self->xI2CMutex);
+                }
+            }
+            screenActive = false;
+            Serial.println("[UI Task] Display timed out and entered sleep mode.");
+        }
+
+        // --- 4. OLED Rendering (Using cached network parameters, zero serial port overhead) ---
+        if (self->config.enableOLED && self->xI2CMutex != NULL && (currentMillis - lastOLEDUpdateTime >= 1000)) {
+            if (xSemaphoreTake(self->xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                oled_update_display(
+                    self->temp, self->hum,
+                    self->ax, self->ay, self->az,
+                    self->vibration, self->tilt,
+                    self->alertState,
+                    self->netConnected, "Cellular", self->signalStrength
+                );
+                xSemaphoreGive(self->xI2CMutex);
+            }
+            lastOLEDUpdateTime = currentMillis;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100)); // Poll every 100 ms
+    }
 }

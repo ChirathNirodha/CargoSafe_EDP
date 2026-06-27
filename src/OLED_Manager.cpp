@@ -21,12 +21,14 @@ static unsigned long lastPageSwitchTime = -PAGE_GENERAL_SWITCH_INTERVAL; // Init
 static uint8_t lastAlertMask = 0;
 
 bool oled_init() {
+    Serial.println(F("[OLED] Starting SSD1306 initialization..."));
     // SSD1306_I2C_ADDRESS is defined in config.h (typically 0x3C)
     if (!display.begin(SSD1306_SWITCHCAPVCC, SSD1306_I2C_ADDRESS)) {
-        Serial.println(F("[OLED Error] SSD1306 allocation failed."));
+        Serial.println(F("[OLED Error] SSD1306 allocation failed. Check I2C address/connections."));
         return false;
     }
     
+    Serial.println(F("[OLED] SSD1306 initialized successfully."));
     display.clearDisplay();
     display.setTextColor(SSD1306_WHITE);
     display.setTextSize(1);

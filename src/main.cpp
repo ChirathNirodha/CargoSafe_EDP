@@ -20,32 +20,48 @@ void setup() {
     // Initialize standard status LED pin
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
-    
-    // --- Select Operational Profile Mode ---
-    // - SystemMode::MODE_SIMPLE: Continuous active polling, no sleep.
-    // - SystemMode::MODE_LARGE_INTERVAL: Deep sleep between sparse upload cycles (>5 min).
-    // - SystemMode::MODE_CONTINUOUS: Fast sampling/SD logging, light sleep, event-driven cellular uploads.
-    config.mode = SystemMode::MODE_LARGE_INTERVAL; 
+    config.mode = SystemMode::MODE_CONTINUOUS; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
     
     // --- Configure intervals & features ---
-    config.samplingIntervalMs  = 60000;    // Poll sensors every 60s
-    config.uploadIntervalMs    = 60000;   // Post telemetry to server every 60s
+    config.samplingIntervalMs  = 100;    // Poll sensors every 2s (normal sample rate)
+    config.uploadIntervalMs    = 10000;  // Upload telemetry every 2 minutes (120s)
     config.activeMonitorTimeMs = 60000;   // Keep-awake duration after alert
     config.enableSDLogging     = true;
     config.enableOLED          = true;
+    
+    // =========================================================================
+    // INTERVAL CONFIGURATION EXAMPLES:
+    // 
+    // --- LARGE INTERVAL MODE (FSM / Deep Sleep Cycles) ---
+    // 1. GSM Power ON/OFF Method (Modem turns fully off during sleep, saves max power)
+    //    Sampling: 2000 ms | Upload: 600000 ms (10 minutes)
+    // 
+    // 2. GSM Sleep Method (Modem sleeps and wakes up, faster connections)
+    //    Sampling: 2000 ms | Upload: 120000 ms (2 minutes)
+    // 
+    // 3. GSM Fully ON Method (Modem stays connected, edge case FSM)
+    //    Sampling: 5000 ms | Upload: 65000 ms (65 seconds)
+    // 
+    // --- CONTINUOUS MODE (RTOS Multitasking / Awake continuously) ---
+    // 4. High Sampling Frequency (Fast active tracking)
+    //    Sampling: 100 ms  | Upload: 10000 ms (10 seconds)
+    // 
+    // 5. Normal Continuous Frequency (Standard responsive tracking)
+    //    Sampling: 2000 ms | Upload: 30000 ms (30 seconds)
+    // =========================================================================
     
     Serial.println("[MAIN] Starting CargoSafe State Machine...");
     stateManager.begin(config);
 }
 
 void loop() {
-    // Orcherstrate sensor sampling, SD logging, network uploads, and sleep sequences
-    stateManager.update();
-    
     // Toggle status LED (heartbeat)
     static unsigned long lastLEDToggle = 0;
     if (millis() - lastLEDToggle >= 500) {
         lastLEDToggle = millis();
         digitalWrite(LED_PIN, !digitalRead(LED_PIN));
     }
+    
+    // Yield the loopTask to let FreeRTOS tasks run smoothly
+    delay(10);
 }

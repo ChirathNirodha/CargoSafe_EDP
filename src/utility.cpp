@@ -8,6 +8,24 @@
 #include <sys/time.h>
 
 // Helper to construct the standardized JSON telemetry payload
+/*
+Json Format
+{
+  "device_id": "Your_Device_ID_Here",
+  "api_key": "Your_API_Key_Here",
+  "timestamp": "2023-08-01T12:34:56Z",
+  "temp": 25.5,
+  "hum": 60.2,
+  "shock_x": 0.123,
+  "shock_y": -0.456,
+  "shock_z": 0.789,
+  "vibration": 0.012,
+  "tilt": 15.3,
+  "lat": 12.345678,
+  "lon": 98.765432,
+  "flags": ["TEMP_HI", "HUM_LO", "SHOCK"]
+}
+*/
 String buildJSONPayload(const String& utcTime, float temp, float hum, float sx, float sy, float sz, float vibration, float tilt, String lat, String lon, uint8_t alertState) {
     String json = "{\n";
     json += "  \"device_id\": \"" + String(DEVICE_ID) + "\",\n";
