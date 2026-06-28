@@ -39,6 +39,12 @@ struct TelemetryData {
     String timestamp;
 };
 
+enum class GsmSleepStrategy {
+    POWER_OFF,  // Power OFF modem completely during sleep (Sufficient time)
+    SLEEP,      // Put modem to low-power Sleep mode during sleep
+    KEEP_ON     // Keep modem fully ON and active (Short interval)
+};
+
 struct SystemConfig {
     SystemMode mode              = SystemMode::MODE_CONTINUOUS;
     uint32_t samplingIntervalMs  = 5000;    // Time between polls
@@ -46,6 +52,7 @@ struct SystemConfig {
     uint32_t activeMonitorTimeMs = 60000;   // Stay awake duration after alert (Continuous Mode)
     bool enableSDLogging         = true;
     bool enableOLED              = true;
+    GsmSleepStrategy gsmStrategy = GsmSleepStrategy::KEEP_ON; // Automatically set by validation
 };
 
 class StateManager {

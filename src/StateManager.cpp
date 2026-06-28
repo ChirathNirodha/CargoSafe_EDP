@@ -47,20 +47,38 @@ StateManager::StateManager(const SystemConfig& cfg, A7670SA_Manager& gsmInstance
 }
 
 void StateManager::validateAndCorrectConfig(SystemConfig& config) {
-    // 1. If Large Interval Mode (Deep Sleep) is selected, verify the sleep duration is long enough
-    // to complete a full active cycle. This requires at least GSM_SLEEP_THRESHOLD_MS (1 minute).
+    // 1. If Large Interval Mode (Deep Sleep) is selected:
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
-        if (config.uploadIntervalMs < GSM_SLEEP_THRESHOLD_MS) {
+        // Cascade Check A: Can we afford to turn the GSM fully OFF during sleep?
+        if (config.samplingIntervalMs >= CYCLE_TIME_GSM_OFF_MS) {
+            config.gsmStrategy = GsmSleepStrategy::POWER_OFF;
+            Serial.println("[FSM Config] Strategy Selected: GSM Power ON/OFF (Max Power Savings)");
+        }
+        // Cascade Check B: Can we afford to put the GSM to sleep?
+        else if (config.samplingIntervalMs >= CYCLE_TIME_GSM_SLEEP_MS) {
+            config.gsmStrategy = GsmSleepStrategy::SLEEP;
+            Serial.println("[FSM Config] Strategy Selected: GSM Sleep/Wake (Medium Power Savings)");
+        }
+        // Cascade Check C: Can we afford to keep the GSM fully ON?
+        else if (config.samplingIntervalMs >= CYCLE_TIME_GSM_ON_MS) {
+            config.gsmStrategy = GsmSleepStrategy::KEEP_ON;
+            Serial.println("[FSM Config] Strategy Selected: GSM Keep ON (Short Sleep)");
+        }
+        // Else: The sampling interval is too short even for GSM Keep ON with deep sleep
+        else {
             config.mode = SystemMode::MODE_CONTINUOUS;
-            Serial.printf("[FSM Warning] Upload interval (%d ms) is too short for Deep Sleep. Falling back to MODE_CONTINUOUS.\n", config.uploadIntervalMs);
+            Serial.printf("[FSM Warning] Sampling interval (%u ms) is too short for Deep Sleep. "
+                          "Falling back to MODE_CONTINUOUS.\n", config.samplingIntervalMs);
         }
     }
     
-    // 2. If Continuous Mode is selected, ensure the upload interval is always larger than the sampling interval.
+    // 2. If Continuous Mode is selected (or fell back to it):
     if (config.mode == SystemMode::MODE_CONTINUOUS) {
-        if (config.uploadIntervalMs <= config.samplingIntervalMs) {
-            config.uploadIntervalMs = config.samplingIntervalMs * 10; // Default to 10x sampling rate
-            Serial.printf("[FSM Warning] Continuous Mode upload interval must be larger than sampling. Adjusted upload to %d ms.\n", config.uploadIntervalMs);
+        // Enforce uploadIntervalMs >= samplingIntervalMs
+        if (config.uploadIntervalMs < config.samplingIntervalMs) {
+            config.uploadIntervalMs = config.samplingIntervalMs;
+            Serial.printf("[FSM Warning] Continuous Mode upload interval was smaller than sampling. "
+                          "Adjusted upload interval to %u ms.\n", config.uploadIntervalMs);
         }
     }
 }
@@ -385,14 +403,40 @@ void StateManager::doCommunicate() {
         Serial.println("[FSM Error] GSM Offline. Cannot upload.");
     }
     
-    // Shut down cellular transceivers in Large Interval Mode before sleep
+    // Manage cellular transceivers in Large Interval Mode before sleep
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
-        if (config.uploadIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { // Only power off if the next sample is more than 5 minutes away
+        if (config.gsmStrategy == GsmSleepStrategy::POWER_OFF) {
             Serial.println("[FSM] Powering off GSM module for deep sleep.");    
             gsm->powerOffGPS();
             gsm->powerOff();
             gsmInitialized = false;
         }
+        else if (config.gsmStrategy == GsmSleepStrategy::SLEEP) {
+            Serial.println("[FSM] Putting GSM module to sleep.");
+            gsm->setSleepMode(true);
+        }
+        else if (config.gsmStrategy == GsmSleepStrategy::KEEP_ON) {
+            Serial.println("[FSM] Keeping GSM module fully ON.");
+            gsm->setSleepMode(false);
+        }
+        
+        // Refresh the display to show the second page (since connection/upload took >5s)
+        // and hold it for 4 seconds so the user can read the environment/motion stats before sleep.
+        if (config.enableOLED) {
+            bool connected = gsmInitialized ? gsm->isNetworkConnected() : false;
+            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                oled_update_display(
+                    temp, hum, 
+                    ax, ay, az, 
+                    vibration, tilt, 
+                    alertState, 
+                    connected, "Cellular", 99
+                );
+                xSemaphoreGive(xI2CMutex);
+            }
+            delay(4000); // 4-second visibility delay
+        }
+        
         currentState = SystemState::STATE_SLEEP_PREPARE;
     } else {
         lastSampleTime = millis();
@@ -524,8 +568,8 @@ void StateManager::configureDeepSleepWakeups() {
         esp_sleep_enable_ext1_wakeup(ext1_bitmask, ESP_EXT1_WAKEUP_ANY_HIGH);
     }
     
-    // 3. Enable timer wakeup based on configured upload interval
-    uint64_t sleepTimeUs = (uint64_t)config.uploadIntervalMs * 1000;
+    // 3. Enable timer wakeup based on configured sampling interval
+    uint64_t sleepTimeUs = (uint64_t)config.samplingIntervalMs * 1000;
     esp_sleep_enable_timer_wakeup(sleepTimeUs);
 }
 
@@ -829,24 +873,20 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
             Serial.println("[CommTask Error] HTTP Upload Failed.");
         }
 
-        if (self->config.mode == SystemMode::MODE_LARGE_INTERVAL){
-            if (self->config.samplingIntervalMs > GSM_POWER_OFF_THRESHOLD_MS) { 
-                // Only power off if the next sample is more than 5 minutes away
-                Serial.println("[CommTask] Powering off GSM module for deep sleep.");
-                self->gsm->powerOffGPS();
-                self->gsm->powerOff();
-                self->gsmInitialized = false;
-            }
-            else if (self->config.samplingIntervalMs > GSM_SLEEP_THRESHOLD_MS) { 
-                // If it is longer than the sleep threshold (e.g. 1 minute), put it to sleep
-                self->gsm->setSleepMode(true); // Put GSM into sleep mode
-                Serial.println("[CommTask] GSM module put into sleep mode to save power.");
-            }
-            else {
-                // If the next sample is very short, keep the GSM active and responsive
-                self->gsm->setSleepMode(false);
-                Serial.println("[CommTask] GSM module remains ON (active mode) for next sample.");
-            }
+        // Put GSM to sleep/power off between continuous uploads if the upload interval is large
+        if (self->config.uploadIntervalMs >= CYCLE_TIME_GSM_OFF_MS) {
+            Serial.println("[CommTask] Powering off GSM module between uploads.");
+            self->gsm->powerOffGPS();
+            self->gsm->powerOff();
+            self->gsmInitialized = false;
+        }
+        else if (self->config.uploadIntervalMs >= CYCLE_TIME_GSM_SLEEP_MS) {
+            self->gsm->setSleepMode(true); // Put GSM into sleep mode
+            Serial.println("[CommTask] GSM module put into sleep mode between uploads.");
+        }
+        else {
+            self->gsm->setSleepMode(false);
+            Serial.println("[CommTask] GSM module remains ON (active mode) between uploads.");
         }
     } 
 }

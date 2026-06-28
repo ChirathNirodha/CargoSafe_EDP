@@ -68,7 +68,8 @@
 
 // --- Time interval ranges ---
 #define MIN_LONG_INTERVAL_MS 1000
-#define GSM_POWER_OFF_THRESHOLD_MS 300000 // Should power off GSM if next sample is more than 5 minutes away
-#define GSM_SLEEP_THRESHOLD_MS 60000 // Should sleep if next sample is more than 1 minute away
+#define CYCLE_TIME_GSM_OFF_MS   30000 // Boot, UART sync, network register, GPS, post, sleep (30s)
+#define CYCLE_TIME_GSM_SLEEP_MS 10000 // Wake, handshake, post, sleep (10s)
+#define CYCLE_TIME_GSM_ON_MS    5000  // Direct post (5s)
 #define SCREEN_TIMEOUT_MS 30000 // OLED display timeout after 30 seconds of inactivity
 #endif // CONFIG_H
