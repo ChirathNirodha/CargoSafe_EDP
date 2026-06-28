@@ -3,18 +3,24 @@
 
 #include <Arduino.h>
 
+// Define callback type for non-blocking page cycling updates during modem waiting states
+typedef void (*WaitCallback)(uint32_t ms);
+
 class A7670SA_Manager {
 private:
     HardwareSerial* gsmSerial;
     int pwrKeyPin;
     int rxPin;
     int txPin;
+    WaitCallback waitCallback = nullptr;
 
     // Internal helpers
     void flushSerial();
     double convertNMEAtoDecimal(const String& nmea, const String& dir);
 
 public:
+    void setWaitCallback(WaitCallback cb);
+    void waitDelay(uint32_t ms);
     A7670SA_Manager(HardwareSerial& serial, int pwrKey, int rx, int tx);
 
     // Initialization & Power

@@ -49,7 +49,7 @@
 
 
 // --- NETWORK CONNECTIVITY ---
-#define SERVER_URL "https://webhook.site/2933dece-69e7-4968-92de-fc2809b20061"
+#define SERVER_URL "https://webhook.site/2dee20f8-b512-4b48-a991-145248632c13"
 #define DEVICE_ID "Your_Device_ID_Here"
 #define API_KEY "Your_API_Key_Here"
 #define MOBILE_NUMBER "+94771234567"

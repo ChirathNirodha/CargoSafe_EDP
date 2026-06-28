@@ -20,11 +20,11 @@ void setup() {
     // Initialize standard status LED pin
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
-    config.mode = SystemMode::MODE_CONTINUOUS; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
+    config.mode = SystemMode::MODE_LARGE_INTERVAL; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
     
     // --- Configure intervals & features ---
-    config.samplingIntervalMs  = 100;    // Poll sensors every 2s (normal sample rate)
-    config.uploadIntervalMs    = 10000;  // Upload telemetry every 2 minutes (120s)
+    config.samplingIntervalMs  = 30000;    // Poll sensors every 2s (normal sample rate)
+    config.uploadIntervalMs    = 30000;  // Upload telemetry every 2 minutes (120s)
     config.activeMonitorTimeMs = 60000;   // Keep-awake duration after alert
     config.enableSDLogging     = true;
     config.enableOLED          = true;
@@ -34,20 +34,28 @@ void setup() {
     // 
     // --- LARGE INTERVAL MODE (FSM / Deep Sleep Cycles) ---
     // 1. GSM Power ON/OFF Method (Modem turns fully off during sleep, saves max power)
-    //    Sampling: 2000 ms | Upload: 600000 ms (10 minutes)
+    //    Strategy chosen: POWER_OFF (Requires Sampling >= 30 seconds)
+    //    config.samplingIntervalMs = 60000; // Deep sleep for 10 minutes
+    //    config.uploadIntervalMs   = 60000; 
     // 
     // 2. GSM Sleep Method (Modem sleeps and wakes up, faster connections)
-    //    Sampling: 2000 ms | Upload: 120000 ms (2 minutes)
+    //    Strategy chosen: SLEEP (Requires 30 seconds > Sampling >= 10 seconds)
+    //    config.samplingIntervalMs = 30000;  // Deep sleep for 20 seconds
+    //    config.uploadIntervalMs   = 30000;  
     // 
-    // 3. GSM Fully ON Method (Modem stays connected, edge case FSM)
-    //    Sampling: 5000 ms | Upload: 65000 ms (65 seconds)
+    // 3. GSM Fully ON Method (Modem remains active, short deep sleep)
+    //    Strategy chosen: KEEP_ON (Requires 10 seconds > Sampling >= 5 seconds)
+    //    config.samplingIntervalMs = 15000;   // Deep sleep for 8 seconds
+    //    config.uploadIntervalMs   = 15000;   
     // 
     // --- CONTINUOUS MODE (RTOS Multitasking / Awake continuously) ---
     // 4. High Sampling Frequency (Fast active tracking)
-    //    Sampling: 100 ms  | Upload: 10000 ms (10 seconds)
+    //    config.samplingIntervalMs = 100;    // Poll sensors at 10Hz
+    //    config.uploadIntervalMs   = 10000;  // Upload telemetry every 10 seconds
     // 
     // 5. Normal Continuous Frequency (Standard responsive tracking)
-    //    Sampling: 2000 ms | Upload: 30000 ms (30 seconds)
+    //    config.samplingIntervalMs = 2000;   // Poll sensors every 2 seconds
+    //    config.uploadIntervalMs   = 30000;  // Upload telemetry every 30 seconds
     // =========================================================================
     
     Serial.println("[MAIN] Starting CargoSafe State Machine...");

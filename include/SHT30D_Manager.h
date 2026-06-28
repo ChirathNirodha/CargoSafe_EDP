@@ -15,14 +15,14 @@ struct SHT30_CONFIG {
     uint8_t i2c_address = 0x45;
     int alert_pin = 6;
 
-    float temp_hi_set_limit = 45.0;
-    float temp_hi_clear_limit = 40.0;
-    float temp_lo_set_limit = 15.0;
-    float temp_lo_clear_limit = 20.0;
-    float hum_hi_set_limit = 100.0;
-    float hum_hi_clear_limit = 98.0;
-    float hum_lo_set_limit = 10.0;
-    float hum_lo_clear_limit = 15.0;
+    float temp_hi_set_limit = 37.0;
+    float temp_hi_clear_limit = 35.0;
+    float temp_lo_set_limit = 29.0;
+    float temp_lo_clear_limit = 31.0;
+    float hum_hi_set_limit = 85.0;
+    float hum_hi_clear_limit = 80.0;
+    float hum_lo_set_limit = 65.0;
+    float hum_lo_clear_limit = 70.0;
 };
 
 bool sht30_init(const SHT30_CONFIG& config = SHT30_CONFIG());

@@ -10,6 +10,18 @@ A7670SA_Manager::A7670SA_Manager(HardwareSerial& serial, int pwrKey, int rx, int
     txPin = tx;
 }
 
+void A7670SA_Manager::setWaitCallback(WaitCallback cb) {
+    waitCallback = cb;
+}
+
+void A7670SA_Manager::waitDelay(uint32_t ms) {
+    if (waitCallback != nullptr) {
+        waitCallback(ms);
+    } else {
+        delay(ms);
+    }
+}
+
 void A7670SA_Manager::begin(long baudRate) {
     pinMode(pwrKeyPin, OUTPUT);
     digitalWrite(pwrKeyPin, LOW); // Gate LOW = MOSFET OFF = PWRKEY HIGH
@@ -85,24 +97,30 @@ String A7670SA_Manager::sendCustomAT(const String& cmd, unsigned long timeout, b
 }
 
 void A7670SA_Manager::powerOn() {
-    Serial.println(F("[GSM] Checking if A7670SA is already awake..."));
-    
-    // 1. Try to communicate with the modem first
-    bool alreadyOn = false;
+    Serial.println(F("[GSM] Running robust Power ON sequence..."));
+
+    // 1. Ensure the UART clock is awake by pulling DTR (GSM_SLEEP_PIN) LOW
+    digitalWrite(GSM_SLEEP_PIN, LOW);
+    delay(100); // Wait 100ms for UART interface to stabilize
+
+    // 2. Check if the modem is already awake and responsive
+    bool responsive = false;
     for (int i = 0; i < 3; i++) {
-        String res = sendCustomAT("AT", 500);
+        String res = sendCustomAT("AT", 300, false);
         if (res.indexOf("OK") != -1) {
-            alreadyOn = true;
+            responsive = true;
             break;
         }
-        delay(100);
+        delay(50);
     }
-    
-    if (alreadyOn) {
-        Serial.println(F("[GSM] A7670SA is already ON. Skipping PWRKEY toggle."));
+
+    if (responsive) {
+        Serial.println(F("[GSM] Modem is already awake. Disabling sleep mode (CSCLK=0)..."));
+        sendCustomAT("AT+CSCLK=0", 1000, false);
     } else {
-        Serial.println(F("[GSM] A7670SA is OFF. Toggling PWRKEY to turn ON..."));
+        Serial.println(F("[GSM] Modem is unresponsive. Attempting first PWRKEY toggle..."));
         
+        // PWRKEY toggle sequence (MOSFET gate high to pull key low)
         digitalWrite(pwrKeyPin, LOW);
         delay(200);
         digitalWrite(pwrKeyPin, HIGH);
@@ -113,31 +131,54 @@ void A7670SA_Manager::powerOn() {
         unsigned long bootStart = millis();
         bool bootSuccess = false;
         while (millis() - bootStart < 10000) {
-            String res = sendCustomAT("AT", 500);
+            String res = sendCustomAT("AT", 300, false);
             if (res.indexOf("OK") != -1) {
                 bootSuccess = true;
                 break;
             }
-            delay(500);
+            waitDelay(500);
         }
-        
+
+        // If the first toggle failed, the modem may have already been powered ON (but hung)
+        // and the toggle powered it OFF. We attempt a second toggle to power it back ON.
+        if (!bootSuccess) {
+            Serial.println(F("[GSM Warning] Unresponsive after first toggle. Attempting second PWRKEY toggle..."));
+            digitalWrite(pwrKeyPin, LOW);
+            delay(200);
+            digitalWrite(pwrKeyPin, HIGH);
+            delay(1000); // 1-second pulse
+            digitalWrite(pwrKeyPin, LOW);
+
+            bootStart = millis();
+            while (millis() - bootStart < 10000) {
+                String res = sendCustomAT("AT", 300, false);
+                if (res.indexOf("OK") != -1) {
+                    bootSuccess = true;
+                    break;
+                }
+                waitDelay(500);
+            }
+        }
+
         if (bootSuccess) {
             Serial.println(F("[GSM] A7670SA booted successfully."));
+            sendCustomAT("AT+CSCLK=0", 1000, false);
         } else {
-            Serial.println(F("[GSM Warning] No response from A7670SA after PWRKEY toggle."));
+            Serial.println(F("[GSM Error] Failed to turn A7670SA ON after dual PWRKEY toggles!"));
+            return;
         }
     }
-    
-    // Perform standard configuration
-    sendCustomAT("ATE0", 1000); // Disable echo
-    sendCustomAT("AT+CFUN=1", 2000); // RF ON
-    sendCustomAT("AT+CTZU=1", 1000); // NITZ Auto-time
+
+    // 3. Perform standard configuration to ensure it is in a clean working state
+    sendCustomAT("ATE0", 1000, false);             // Disable echo
+    sendCustomAT("AT+CFUN=1", 2000, false);         // RF ON
+    sendCustomAT("AT+CTZU=1", 1000, false);         // NITZ Auto-time
     
     #ifdef GSM_APN
     String apnCmd = "AT+CGDCONT=1,\"IP\",\"" + String(GSM_APN) + "\"";
-    sendCustomAT(apnCmd, 2000);
+    sendCustomAT(apnCmd, 2000, false);
     #else
-    sendCustomAT("AT+CGDCONT=1,\"IP\",\"dialogbb\"", 2000); // Default APN
+    sendCustomAT("AT+CGDCONT=1,\"IP\",\"dialogbb\"", 2000, false); // Default APN
     #endif
 }
 
@@ -170,6 +211,17 @@ bool A7670SA_Manager::setSleepMode(bool enable) {
 }
 
 bool A7670SA_Manager::isNetworkConnected() {
+    static bool cachedStatus = false;
+    static unsigned long lastCheckTime = 0;
+
+    // Return cached result if queried within 3 seconds of the last actual check
+    if (millis() - lastCheckTime < 3000 && lastCheckTime != 0) {
+        return cachedStatus;
+    }
+    lastCheckTime = millis();
+
+    bool registered = false;
+
     // Check AT+CREG? (Circuit Switched GSM/UMTS registration status)
     String res = sendCustomAT("AT+CREG?", 2000, true);
     int pos = res.indexOf("+CREG: ");
@@ -183,29 +235,33 @@ bool A7670SA_Manager::isNetworkConnected() {
             statStr.trim();
             int stat = statStr.toInt();
             if (stat == 1 || stat == 5) {
-                return true;
+                registered = true;
             }
         }
     }
 
-    // Check AT+CEREG? (EPS/LTE registration status)
-    res = sendCustomAT("AT+CEREG?", 2000, true);
-    pos = res.indexOf("+CEREG: ");
-    if (pos != -1) {
-        int commaPos = res.indexOf(',', pos);
-        if (commaPos != -1) {
-            int secondComma = res.indexOf(',', commaPos + 1);
-            String statStr = (secondComma != -1) ? 
-                             res.substring(commaPos + 1, secondComma) : 
-                             res.substring(commaPos + 1);
-            statStr.trim();
-            int stat = statStr.toInt();
-            if (stat == 1 || stat == 5) {
-                return true;
+    // Check AT+CEREG? (EPS/LTE registration status) if not already registered on CREG
+    if (!registered) {
+        res = sendCustomAT("AT+CEREG?", 2000, true);
+        pos = res.indexOf("+CEREG: ");
+        if (pos != -1) {
+            int commaPos = res.indexOf(',', pos);
+            if (commaPos != -1) {
+                int secondComma = res.indexOf(',', commaPos + 1);
+                String statStr = (secondComma != -1) ? 
+                                 res.substring(commaPos + 1, secondComma) : 
+                                 res.substring(commaPos + 1);
+                statStr.trim();
+                int stat = statStr.toInt();
+                if (stat == 1 || stat == 5) {
+                    registered = true;
+                }
             }
         }
     }
-    return false;
+
+    cachedStatus = registered;
+    return registered;
 }
 
 bool A7670SA_Manager::powerOnGPS() {

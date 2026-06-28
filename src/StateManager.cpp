@@ -10,6 +10,43 @@ RTC_DATA_ATTR static unsigned long rtcLastUploadTime = 0;
 RTC_DATA_ATTR static bool rtcAlertTriggered = false;
 RTC_DATA_ATTR static bool rtcShtAlertTriggered = false;
 
+// Static instance pointer to allow the callback to access StateManager members
+static StateManager* stateManagerInstance = nullptr;
+
+// Wait callback that updates the OLED screen in the background while the GSM module is waiting
+void StateManager::oledWaitCallback(uint32_t ms) {
+    if (stateManagerInstance == nullptr) {
+        delay(ms);
+        return;
+    }
+
+    // AVOID CONFLICT IN CONTINUOUS MODE:
+    // If running in multitasking mode, let the dedicated vUserInterfaceTask handle OLED refreshes.
+    if (stateManagerInstance->config.mode == SystemMode::MODE_CONTINUOUS) {
+        delay(ms);
+        return;
+    }
+
+    // LARGE INTERVAL MODE: Cycle display pages while the CPU is otherwise idle/waiting
+    unsigned long start = millis();
+    while (millis() - start < ms) {
+        if (stateManagerInstance->config.enableOLED && stateManagerInstance->xI2CMutex != NULL) {
+            bool connected = stateManagerInstance->gsmInitialized ? stateManagerInstance->gsm->isNetworkConnected() : false;
+            if (xSemaphoreTake(stateManagerInstance->xI2CMutex, 0) == pdTRUE) {
+                oled_update_display(
+                    stateManagerInstance->temp, stateManagerInstance->hum,
+                    stateManagerInstance->ax, stateManagerInstance->ay, stateManagerInstance->az,
+                    stateManagerInstance->vibration, stateManagerInstance->tilt,
+                    stateManagerInstance->alertState,
+                    connected, "Cellular", 99
+                );
+                xSemaphoreGive(stateManagerInstance->xI2CMutex);
+            }
+        }
+        delay(100); // Poll and yield CPU
+    }
+}
+
 StateManager::StateManager(const SystemConfig& cfg, A7670SA_Manager& gsmInstance) {
     config = cfg;
     gsm = &gsmInstance;
@@ -85,6 +122,10 @@ void StateManager::validateAndCorrectConfig(SystemConfig& config) {
 
 void StateManager::begin(const SystemConfig& cfg) {
     config = cfg;
+    
+    // Set static instance pointer and register OLED wait callback with the GSM module
+    stateManagerInstance = this;
+    gsm->setWaitCallback(oledWaitCallback);
     
     // Validate and correct any potential configuration errors in-place
     validateAndCorrectConfig(config);
@@ -331,7 +372,7 @@ void StateManager::doLog() {
 void StateManager::doCommunicate() {
     Serial.println("[FSM] Entering STATE_COMMUNICATE");
     
-    // In Large Interval mode, the GSM transceiver was off; power it on now
+    // In Large Interval mode, wake up or boot the GSM module
     if (config.mode == SystemMode::MODE_LARGE_INTERVAL && !gsmInitialized) {
         gsm->begin(115200);
         gsm->powerOn();
@@ -347,7 +388,7 @@ void StateManager::doCommunicate() {
                 Serial.println("[FSM] GSM registered on network.");
                 break;
             }
-            delay(1000);
+            gsm->waitDelay(1000);
         }
         if (!registered) {
             Serial.println("[FSM Warning] GSM registration timeout.");
@@ -771,26 +812,9 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
             Serial.println("[CommTask] Upload interval elapsed. Preparing periodic upload.");
         }
 
-        // Turn on the GSM if not turned on (for Large Interval Mode or recovery)
-        bool isModemOn = (self->gsm->sendCustomAT("AT", 500, false).indexOf("OK") != -1);
-
-        if (isModemOn){
-            Serial.println("[CommTask] GSM modem is already on. Checking sleep state...");
-            // Module can be either in sleep mode or fully on.
-            // Force to wake up from the sleep mode.
-            self->gsm->setSleepMode(false); // Wake up GSM from sleep mode
-        }
-        else {
-            Serial.println("[CommTask] GSM modem is off. Powering on...");
-            self->gsm->powerOn();
-            self->gsm->powerOnGPS(); 
-
-            if (self->gsm->sendCustomAT("AT", 500, false).indexOf("OK") == -1) {
-                Serial.println("[CommTask Error] Failed to power on GSM modem.");
-                continue; // Skip this upload cycle
-            }
-        }
-
+        // Wakes up the UART sleep line, checks AT, boots if off, and configures standard values
+        self->gsm->powerOn();
+        self->gsm->powerOnGPS();
         self->gsmInitialized = true;
 
         // Check Network Registration 

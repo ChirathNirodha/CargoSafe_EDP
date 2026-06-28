@@ -121,6 +121,9 @@ public:
     // Validates and corrects user configuration parameters in-place on startup
     static void validateAndCorrectConfig(SystemConfig& config);
 
+    // Static wait callback to handle OLED page cycling during blocking network pauses
+    static void oledWaitCallback(uint32_t ms);
+
     // Core state loop update called in main loop()
     void update();
     
