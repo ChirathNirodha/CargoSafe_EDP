@@ -191,6 +191,14 @@ void StateManager::update() {
 void StateManager::doInit() {
     Serial.println("[FSM] Entering STATE_INIT");
     
+    // Turn ON status LED to indicate active wake state
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, HIGH);
+    
+    // Release pad hold on GSM sleep and PWRKEY pins so they can be controlled normally
+    gpio_hold_dis((gpio_num_t)GSM_SLEEP_PIN);
+    gpio_hold_dis((gpio_num_t)GSM_PWRKEY_PIN);
+    
     // 1. Initialize I2C bus
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     
@@ -218,6 +226,8 @@ void StateManager::doInit() {
             Serial.println("[FSM] Wakeup caused by SHT30D Alert pin.");
         }
         rtcAlertTriggered = true;
+    } else if (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0) {
+        Serial.println("[FSM] Woke up from Deep Sleep due to Push Button press.");
     }
     
     // 2. Initialize OLED if enabled
@@ -521,6 +531,14 @@ void StateManager::doSleep() {
         // Map wakeup pins and timer
         configureDeepSleepWakeups();
         
+        // Hold GSM sleep pin HIGH and PWRKEY LOW during deep sleep to keep the modem stable
+        gpio_hold_en((gpio_num_t)GSM_SLEEP_PIN);
+        gpio_hold_en((gpio_num_t)GSM_PWRKEY_PIN);
+        gpio_deep_sleep_hold_en();
+        
+        // Turn OFF status LED to save power during sleep
+        digitalWrite(LED_PIN, LOW);
+        
         Serial.println("[FSM] Entering Deep Sleep.");
         esp_deep_sleep_start();
     } else if (config.mode == SystemMode::MODE_CONTINUOUS) {
@@ -609,7 +627,14 @@ void StateManager::configureDeepSleepWakeups() {
         esp_sleep_enable_ext1_wakeup(ext1_bitmask, ESP_EXT1_WAKEUP_ANY_HIGH);
     }
     
-    // 3. Enable timer wakeup based on configured sampling interval
+    // 3. Configure ext0 wakeup for Active LOW Push Button (pin 21)
+    rtc_gpio_init((gpio_num_t)PUSH_BUTTON_PIN);
+    rtc_gpio_set_direction((gpio_num_t)PUSH_BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en((gpio_num_t)PUSH_BUTTON_PIN);
+    rtc_gpio_pulldown_dis((gpio_num_t)PUSH_BUTTON_PIN);
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)PUSH_BUTTON_PIN, 0); // Wake on LOW
+    
+    // 4. Enable timer wakeup based on configured sampling interval
     uint64_t sleepTimeUs = (uint64_t)config.samplingIntervalMs * 1000;
     esp_sleep_enable_timer_wakeup(sleepTimeUs);
 }
@@ -648,6 +673,29 @@ void StateManager::enterPowerOffMode() {
     
     // 2. Configure PUSH_BUTTON_PIN (GPIO 21) as the absolute ONLY wakeup source
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    
+    // Wait until the button is released and remains stably HIGH (not pressed) for 200ms
+    // This handles contact bounces and slow line rise times perfectly
+    unsigned long highStartTime = millis();
+    while (millis() - highStartTime < 200) {
+        if (digitalRead(PUSH_BUTTON_PIN) == LOW) {
+            highStartTime = millis(); // Reset timer if button bounces or is held LOW
+        }
+        delay(10);
+    }
+    
+    // Explicitly configure RTC pullup to prevent pin 21 from floating during deep sleep
+    rtc_gpio_init((gpio_num_t)PUSH_BUTTON_PIN);
+    rtc_gpio_set_direction((gpio_num_t)PUSH_BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en((gpio_num_t)PUSH_BUTTON_PIN);
+    rtc_gpio_pulldown_dis((gpio_num_t)PUSH_BUTTON_PIN);
+    
+    // Hold GSM PWRKEY low to prevent it from booting during power-off sleep
+    gpio_hold_en((gpio_num_t)GSM_PWRKEY_PIN);
+    gpio_deep_sleep_hold_en();
+    
+    // Turn OFF status LED during manual power-off sleep
+    digitalWrite(LED_PIN, LOW);
     
     // Configure ext0 wakeup: Wake up when PUSH_BUTTON_PIN goes LOW (0)
     esp_sleep_enable_ext0_wakeup((gpio_num_t)PUSH_BUTTON_PIN, 0);
@@ -950,9 +998,7 @@ void StateManager::vUserInterfaceTask(void* pvParameters) {
         }
 
         // --- 2. Push Button Polling (GPIO 21) ---
-        // Temporarily forced to false to prevent GPIO 21 GND-leak from triggering auto-shutdown
-        // bool buttonPressed = (digitalRead(PUSH_BUTTON_PIN) == LOW);
-        bool buttonPressed = false;
+        bool buttonPressed = (digitalRead(PUSH_BUTTON_PIN) == LOW);
         if (buttonPressed) {
             if (buttonPressStartTime == 0) {
                 buttonPressStartTime = currentMillis;

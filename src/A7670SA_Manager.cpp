@@ -61,10 +61,10 @@ double A7670SA_Manager::convertNMEAtoDecimal(const String& nmea, const String& d
 }
 
 String A7670SA_Manager::sendCustomAT(const String& cmd, unsigned long timeout, bool debug, const String& expectedTermination) {
+    flushSerial(); // Clear stale URCs/responses
     String response = "";
     response.reserve(256); // Prevent heap fragmentation during concatenation
     
-    flushSerial();
     gsmSerial->println(cmd);
     
     unsigned long startTime = millis();
@@ -101,24 +101,25 @@ void A7670SA_Manager::powerOn() {
 
     // 1. Ensure the UART clock is awake by pulling DTR (GSM_SLEEP_PIN) LOW
     digitalWrite(GSM_SLEEP_PIN, LOW);
-    delay(100); // Wait 100ms for UART interface to stabilize
 
-    // 2. Check if the modem is already awake and responsive
+    // 2. Wait up to 5 seconds for the modem to respond (in case it was already ON but sleeping)
+    // This prevents false PWRKEY toggles from turning the modem OFF
     bool responsive = false;
-    for (int i = 0; i < 3; i++) {
+    unsigned long checkStart = millis();
+    while (millis() - checkStart < 5000) {
         String res = sendCustomAT("AT", 300, false);
         if (res.indexOf("OK") != -1) {
             responsive = true;
             break;
         }
-        delay(50);
+        delay(200);
     }
 
     if (responsive) {
         Serial.println(F("[GSM] Modem is already awake. Disabling sleep mode (CSCLK=0)..."));
         sendCustomAT("AT+CSCLK=0", 1000, false);
     } else {
-        Serial.println(F("[GSM] Modem is unresponsive. Attempting first PWRKEY toggle..."));
+        Serial.println(F("[GSM] Modem is unresponsive. Attempting PWRKEY toggle..."));
         
         // PWRKEY toggle sequence (MOSFET gate high to pull key low)
         digitalWrite(pwrKeyPin, LOW);
@@ -139,33 +140,11 @@ void A7670SA_Manager::powerOn() {
             waitDelay(500);
         }
 
-        // If the first toggle failed, the modem may have already been powered ON (but hung)
-        // and the toggle powered it OFF. We attempt a second toggle to power it back ON.
-        if (!bootSuccess) {
-            Serial.println(F("[GSM Warning] Unresponsive after first toggle. Attempting second PWRKEY toggle..."));
-            digitalWrite(pwrKeyPin, LOW);
-            delay(200);
-            digitalWrite(pwrKeyPin, HIGH);
-            delay(1000); // 1-second pulse
-            digitalWrite(pwrKeyPin, LOW);
-
-            bootStart = millis();
-            while (millis() - bootStart < 10000) {
-                String res = sendCustomAT("AT", 300, false);
-                if (res.indexOf("OK") != -1) {
-                    bootSuccess = true;
-                    break;
-                }
-                waitDelay(500);
-            }
-        }
-
         if (bootSuccess) {
             Serial.println(F("[GSM] A7670SA booted successfully."));
             sendCustomAT("AT+CSCLK=0", 1000, false);
         } else {
-            Serial.println(F("[GSM Error] Failed to turn A7670SA ON after dual PWRKEY toggles!"));
-            return;
+            Serial.println(F("[GSM Error] Failed to turn A7670SA ON after PWRKEY toggle!"));
         }
     }
 

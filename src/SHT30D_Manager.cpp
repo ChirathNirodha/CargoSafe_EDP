@@ -41,8 +41,8 @@ bool sht30_init(const SHT30_CONFIG& config) {
     );
 
     // 5. Start Periodic Mode
-    // We set it to measure internally at 2Hz (twice a second) with HIGH repeatability.
-    SHT31D_ErrorCode startError = sht30.periodicStart(SHT3XD_REPEATABILITY_HIGH, SHT3XD_FREQUENCY_2HZ);
+    // We set it to measure internally at 10Hz (10 times a second) with HIGH repeatability.
+    SHT31D_ErrorCode startError = sht30.periodicStart(SHT3XD_REPEATABILITY_HIGH, SHT3XD_FREQUENCY_10HZ);
     
     if (startError != SHT3XD_NO_ERROR) {
         Serial.printf("[SHT30D Error] Failed to start periodic mode. Error: %d\n", startError);

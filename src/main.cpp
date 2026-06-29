@@ -20,11 +20,11 @@ void setup() {
     // Initialize standard status LED pin
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
-    config.mode = SystemMode::MODE_LARGE_INTERVAL; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
+    config.mode = SystemMode::MODE_CONTINUOUS; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
     
     // --- Configure intervals & features ---
-    config.samplingIntervalMs  = 30000;    // Poll sensors every 2s (normal sample rate)
-    config.uploadIntervalMs    = 30000;  // Upload telemetry every 2 minutes (120s)
+    config.samplingIntervalMs  = 100;    // Poll sensors every 30 seconds
+    config.uploadIntervalMs    = 10000;  // Upload telemetry every 30 seconds
     config.activeMonitorTimeMs = 60000;   // Keep-awake duration after alert
     config.enableSDLogging     = true;
     config.enableOLED          = true;
@@ -39,12 +39,12 @@ void setup() {
     //    config.uploadIntervalMs   = 60000; 
     // 
     // 2. GSM Sleep Method (Modem sleeps and wakes up, faster connections)
-    //    Strategy chosen: SLEEP (Requires 30 seconds > Sampling >= 10 seconds)
-    //    config.samplingIntervalMs = 30000;  // Deep sleep for 20 seconds
-    //    config.uploadIntervalMs   = 30000;  
+    //    Strategy chosen: SLEEP (Requires 30 seconds > Sampling >= 15 seconds)
+    //    config.samplingIntervalMs = 25000;  // Deep sleep for 20 seconds
+    //    config.uploadIntervalMs   = 25000;  
     // 
     // 3. GSM Fully ON Method (Modem remains active, short deep sleep)
-    //    Strategy chosen: KEEP_ON (Requires 10 seconds > Sampling >= 5 seconds)
+    //    Strategy chosen: KEEP_ON (Requires 15 seconds > Sampling >= 5 seconds)
     //    config.samplingIntervalMs = 15000;   // Deep sleep for 8 seconds
     //    config.uploadIntervalMs   = 15000;   
     // 

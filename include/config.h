@@ -49,7 +49,7 @@
 
 
 // --- NETWORK CONNECTIVITY ---
-#define SERVER_URL "https://webhook.site/2dee20f8-b512-4b48-a991-145248632c13"
+#define SERVER_URL "https://webhook.site/584dbf84-c836-458d-a048-91ebd9651747"
 #define DEVICE_ID "Your_Device_ID_Here"
 #define API_KEY "Your_API_Key_Here"
 #define MOBILE_NUMBER "+94771234567"
@@ -69,7 +69,7 @@
 // --- Time interval ranges ---
 #define MIN_LONG_INTERVAL_MS 1000
 #define CYCLE_TIME_GSM_OFF_MS   30000 // Boot, UART sync, network register, GPS, post, sleep (30s)
-#define CYCLE_TIME_GSM_SLEEP_MS 10000 // Wake, handshake, post, sleep (10s)
+#define CYCLE_TIME_GSM_SLEEP_MS 15000 // Wake, handshake, post, sleep (15s)
 #define CYCLE_TIME_GSM_ON_MS    5000  // Direct post (5s)
 #define SCREEN_TIMEOUT_MS 30000 // OLED display timeout after 30 seconds of inactivity
 #endif // CONFIG_H
