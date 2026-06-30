@@ -227,6 +227,26 @@ void StateManager::doInit() {
         }
         rtcAlertTriggered = true;
     } else if (wakeup_cause == ESP_SLEEP_WAKEUP_EXT0) {
+        if (config.mode == SystemMode::MODE_LARGE_INTERVAL) {
+            // Need to check if a long press detected on the push button, which is connected to EXT0 (RTC_IO)
+            unsigned long pressStart = millis();
+            bool isLongPress = true;
+            
+            while (millis() - pressStart < 5000) {
+                if (digitalRead(PUSH_BUTTON_PIN) == HIGH) { // Button was released early
+                    isLongPress = false;
+                    break;
+                }
+                delay(50);
+            }
+            
+            if (isLongPress) {
+                // User held button for 5s right after wakeup -> Turn OFF immediately
+                Serial.println("[FSM] Long press detected on Push Button. Entering Power OFF mode.");
+                enterPowerOffMode(); 
+                return; // Execution stops here as it enters deep sleep
+            }
+        }
         Serial.println("[FSM] Woke up from Deep Sleep due to Push Button press.");
     }
     
