@@ -199,8 +199,16 @@ void StateManager::doInit() {
     gpio_hold_dis((gpio_num_t)GSM_SLEEP_PIN);
     gpio_hold_dis((gpio_num_t)GSM_PWRKEY_PIN);
     
-    // 1. Initialize I2C bus
+    // 1. Initialize I2C bus first
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    
+    // 2. Initialize OLED driver structure immediately (avoids null pointer dereference on early shutdown)
+    if (config.enableOLED) {
+        if (xI2CMutex != NULL && xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            oled_init();
+            xSemaphoreGive(xI2CMutex);
+        }
+    }
     
     // Read early wakeup sources if we woke up from EXT1 (Deep Sleep Wakeup)
     esp_sleep_wakeup_cause_t wakeup_cause = esp_sleep_get_wakeup_cause();
@@ -213,7 +221,7 @@ void StateManager::doInit() {
         
         // 1. Check if ADXL345 triggered the wakeup
         if (ext1_status & (1ULL << ADXL_INT1_PIN)) {
-            if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            if (xI2CMutex != NULL && xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
                 savedAdxlInterrupt = adxl345_read_interrupt_source(&Wire, ADXL345_I2C_ADDRESS);
                 xSemaphoreGive(xI2CMutex);
             } 
@@ -250,10 +258,9 @@ void StateManager::doInit() {
         Serial.println("[FSM] Woke up from Deep Sleep due to Push Button press.");
     }
     
-    // 2. Initialize OLED if enabled
+    // Draw OLED boot screen if OLED is enabled and we are proceeding to boot
     if (config.enableOLED) {
-        if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
-            oled_init();
+        if (xI2CMutex != NULL && xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
             oled_draw_boot_screen();
             xSemaphoreGive(xI2CMutex);
         } 
@@ -266,6 +273,16 @@ void StateManager::doInit() {
     }
     if (!shtInitialized) {
         Serial.println("[FSM Error] SHT30 Init Failed.");
+    }
+    
+    // If woke up from SHT30 alert, disable the alert now to prevent alert boot-loop.
+    // It will be re-enabled on the next timer wakeup (when rtcShtAlertTriggered remains false).
+    if (rtcShtAlertTriggered && shtInitialized) {
+        Serial.println("[FSM] Woke up on SHT Alert. Disabling SHT30 periodic alerts for this cycle.");
+        if (xI2CMutex != NULL && xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+            sht30_soft_reset(); // Stop periodic mode / disables alert pin
+            xSemaphoreGive(xI2CMutex);
+        }
     }
     
     // 4. Initialize ADXL345
@@ -532,9 +549,9 @@ void StateManager::doSleep() {
         // perform a hardware soft-reset on the SHT30 to clear the alert pin and prevent loops.
         bool hasShtAlert = (alertState & (ALERT_TEMP_HI | ALERT_TEMP_LO | ALERT_HUM_HI | ALERT_HUM_LO)) != 0;
         if (rtcShtAlertTriggered) {
-            Serial.println("[FSM] SHT30 Alert condition detected. Resetting sensor to clear ALERT pin latch.");
+            Serial.println("[FSM] SHT30 Alert condition detected. Clearing SHT30 ALERT register latch.");
             if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
-                sht30_soft_reset();
+                sht30_clear_alerts();
                 xSemaphoreGive(xI2CMutex);
             }
             rtcShtAlertTriggered = false; // Reset the flag
