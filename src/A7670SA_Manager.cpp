@@ -453,8 +453,22 @@ bool A7670SA_Manager::sendHTTPPost(const String& url, const String& headers, con
             String statusCodeStr = actionRes.substring(firstComma + 1, secondComma);
             statusCodeStr.trim();
             int statusCode = statusCodeStr.toInt();
+            
+            // Parse data length
+            String dataLenStr = actionRes.substring(secondComma + 1);
+            dataLenStr.trim();
+            int dataLen = dataLenStr.toInt();
+            
             if (statusCode >= 200 && statusCode < 300) {
                 success = true;
+            } else {
+                Serial.printf("[GSM Debug] HTTP Error Status: %d, Data Length: %d\n", statusCode, dataLen);
+                if (dataLen > 0) {
+                    String readCmd = "AT+HTTPREAD=0," + String(dataLen);
+                    String responseBody = sendCustomAT(readCmd, 5000, true);
+                    Serial.println("[GSM Debug] Error Response Body:");
+                    Serial.println(responseBody);
+                }
             }
         }
     }

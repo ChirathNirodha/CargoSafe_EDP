@@ -1,141 +1,376 @@
 # CargoSafe IoT Gateway: System Architecture & Technical Specifications
 
-This document provides a comprehensive breakdown of the architecture, multitasking task scheduling, threshold evaluation engines, and state management logic implemented in the CargoSafe IoT Gateway firmware.
+This document provides a comprehensive, high-fidelity breakdown of the architecture, multitasking task scheduling, threshold evaluation engines, state management logic, hardware peripherals, and communications flow implemented in the CargoSafe IoT Gateway firmware.
 
 ---
 
 ## 1. System Overview & Hardware Layout
-The CargoSafe Gateway is a safety-critical tracking device designed to monitor cargo conditions during transport. It utilizes an **ESP32-S3 Dual-Core microcontroller** running **FreeRTOS** to coordinate several hardware peripherals:
-* **Environmental Sensor (SHT30)**: Measures temperature and humidity via I2C.
-* **3-Axis Accelerometer (ADXL345)**: Detects physical shock, free-fall, vibration, and tilt angles via I2C.
-* **OLED Display (SSD1306)**: Provides local visual output of conditions, alerts, and connection stats.
-* **SD Card Reader**: Appends telemetry logs locally to a CSV file (`/sensor_log.csv`) via SPI.
-* **Cellular & GNSS Module (A7670SA)**: Handles network registration, syncs time, grabs GPS coordinates, and posts JSON telemetry data to a remote HTTP server via UART.
-* **User Push Button**: Handles page wakes and long-press power shutdowns.
+
+The CargoSafe Gateway is a safety-critical tracking device designed to monitor environmental and structural conditions of cargo during transport. The core controller is an **ESP32-S3 Dual-Core microcontroller** running **FreeRTOS** to coordinate several hardware peripherals.
+
+### 1.1 Hardware Components
+* **Environmental Sensor (SHT30-D)**: Measures temperature and relative humidity. Communicates via the shared I2C bus and provides a hardware interrupt line to wake the ESP32 from deep sleep on threshold violations.
+* **3-Axis Accelerometer (ADXL345)**: Detects physical shock (single tap), free-fall, vibration (using software RMS calculations), and tilt angle relative to gravity. Communicates via I2C and uses two hardware interrupt lines mapped to GPIOs.
+* **OLED Display (SSD1306)**: Provides local visual feedback of sensor data, connection status, signal strength, and active system alerts. Communicates via I2C.
+* **SD Card Reader**: Logs telemetry locally in a comma-separated value (CSV) format. Communicates via the SPI bus.
+* **Cellular & GNSS Module (A7670SA)**: Multi-mode LTE CAT1 module with integrated GNSS. Manages network registration, parses GPS coordinates, falls back to GSM cell tower triangulation (LBS), syncs network clock (NITZ), and uploads JSON-formatted data to a web server via UART.
+* **User Push Button**: Multi-purpose button used to wake the screen from the screen saver, trigger manual display wake-up, or initiate manual system power shutdown (long-press).
+* **Status LED**: Visual heartbeat indicator to show system activity.
+
+### 1.2 Physical GPIO Pin Mapping
+
+The physical ESP32-S3 pins are configured in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h) as follows:
+
+| Peripheral / Interface | Pin Name | ESP32-S3 GPIO | Direction / Mode | Details |
+|---|---|---|---|---|
+| **I2C Bus** | `I2C_SDA_PIN` | GPIO 8 | Bidirectional | Shared SDA line (SHT30, ADXL345, OLED) |
+| | `I2C_SCL_PIN` | GPIO 9 | Output | Shared SCL clock line |
+| **SPI Bus (SD Card)** | `SPI_CS_PIN` | GPIO 10 | Output | SPI chip select line |
+| | `SPI_MOSI_PIN` | GPIO 11 | Output | SPI Master Out Slave In |
+| | `SPI_SCK_PIN` | GPIO 12 | Output | SPI serial clock |
+| | `SPI_MISO_PIN` | GPIO 13 | Input | SPI Master In Slave Out |
+| **Cellular (A7670SA)** | `GSM_PWRKEY_PIN`| GPIO 7 | Output | MOSFET gate control for modem power toggling |
+| | `GSM_TX_PIN` | GPIO 15 | Input | UART1 RX (connected to A7670SA TX) |
+| | `GSM_RX_PIN` | GPIO 16 | Output | UART1 TX (connected to A7670SA RX) |
+| | `GSM_SLEEP_PIN` | GPIO 14 | Output | DTR hardware line for cellular sleep control |
+| **GNSS Module** | `GNSS_RX_PIN` | GPIO 18 | Output | Connected to A7670SA GNSS RX |
+| | `GNSS_TX_PIN` | GPIO 17 | Input | Connected to A7670SA GNSS TX |
+| **Interrupts / Buttons**| `SHT_ALERT_PIN` | GPIO 6 | Input (RTC) | Hardware alert signal from SHT30-D |
+| | `ADXL_INT1_PIN` | GPIO 4 | Input (RTC) | Interrupt 1 from ADXL345 (Shock/Freefall) |
+| | `ADXL_INT2_PIN` | GPIO 5 | Input | Interrupt 2 from ADXL345 (Optional route) |
+| | `PUSH_BUTTON_PIN`| GPIO 21 | Input (RTC) | Active LOW push button |
+| **User Indicators** | `LED_PIN` | GPIO 48 | Output | Heartbeat & system status indicator LED |
 
 ---
 
-## 2. Hybrid Architecture (FSM vs. Multitasking)
+## 2. Hybrid Execution Architecture (FSM vs. Multitasking)
 
-The device operates on a **hybrid architecture** that switches behavior depending on the configured profile mode:
+The device operates on a **hybrid firmware architecture** designed to balance extreme low-power sleep efficiency with high-frequency real-time sampling and cellular communications. The behavior changes dynamically based on the configured profile mode:
 
 ```mermaid
 graph TD
-    A[ESP32 Boot] --> B{Profile Mode?}
-    B -->|Large Interval Mode| C[Sequential FSM]
-    B -->|Continuous Mode| D[FreeRTOS Multitasking Tasks]
+    A[ESP32 Power On / Reset] --> B[doInit In StateManager]
+    B --> C{Profile Mode?}
     
-    C --> C1[Init -> Poll -> Log -> Upload -> Sleep]
-    C1 --> C2[Deep Sleep Wakeup] --> A
+    C -->|MODE_LARGE_INTERVAL| D[FSM: Sequential Run-to-Sleep]
+    C -->|MODE_CONTINUOUS| E[FreeRTOS: Multitasking Active Monitor]
     
-    D --> D1[4 Tasks Running Concurrently on Core 0 & Core 1]
+    %% FSM Execution
+    subgraph Profile A: FSM Run-to-Sleep
+        D --> D1[doPoll: Sample environmental & motion sensors]
+        D1 --> D2[doLog: Write data to SD Card CSV]
+        D2 --> D3[doCommunicate: Turn on GSM, sync time, get GPS, post JSON]
+        D3 --> D4[doSleep: Configure EXT1/EXT0/Timer wakeups, enter deep sleep]
+        D4 -->|Wakeup Event| A
+    end
+    
+    %% Multitasking Execution
+    subgraph Profile B: RTOS Multitasking
+        E --> E1[Create Mutexes, Queue, & Alarm Semaphore]
+        E1 --> E2[Spawn 4 Tasks on Core 0 & Core 1]
+        
+        E2 --> T1[vSensorSamplingTask - Core 1, Pri 3]
+        E2 --> T2[vDataLoggingTask - Core 1, Pri 2]
+        E2 --> T3[vCellularTelemetryTask - Core 0, Pri 2]
+        E2 --> T4[vUserInterfaceTask - Core 0, Pri 1]
+    end
 ```
 
 ### Profile A: Sequential Run-to-Sleep (Large Interval Mode)
-When `config.mode = SystemMode::MODE_LARGE_INTERVAL` (designed for sparse intervals, e.g., >= 1 minute):
-1. **Boot**: The system boots up.
-2. **Execute**: It runs a single sequential run-through of the legacy FSM methods: `doInit()`, `doPoll()`, `doLog()`, `doCommunicate()`, and `doSleep()`.
-3. **Shutdown**: It enters a deep sleep state immediately. **No concurrent tasks are ever spawned**, maximizing power savings.
+When `config.mode = SystemMode::MODE_LARGE_INTERVAL` (designed for long logging intervals, e.g. $\ge 1\text{ minute}$):
+1. **Boot**: The system wakes up or boots. It runs a single sequential run-through of the legacy finite state machine (FSM) methods inside [StateManager.cpp](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp): [doInit](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L191) $\rightarrow$ [doPoll](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L318) $\rightarrow$ [doLog](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L405) $\rightarrow$ [doCommunicate](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L419) $\rightarrow$ [doSleep](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L535).
+2. **Deep Sleep**: The device configures the real-time clock (RTC) wakeup controllers and enters deep sleep immediately, turning off the CPU cores, RAM (except RTC fast/slow memory), and flash, maximizing battery life. No concurrent background tasks are spawned.
 
 ### Profile B: Multitasking Active Monitor (Continuous Mode)
-When `config.mode` is set to `MODE_CONTINUOUS` (designed for real-time tracking):
-* No sequential FSM loop runs. `loop()` in `main.cpp` is emptied except for a heartbeat LED.
-* The system spawns **4 concurrent FreeRTOS tasks** distributed across the two ESP32 cores.
+When `config.mode = SystemMode::MODE_CONTINUOUS` (designed for high-frequency tracking and instant response to motion/environmental alarms):
+1. **Startup**: The legacy sequential FSM logic is bypassed in [begin](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L123) after initialization.
+2. **Task Spawning**: The system registers four concurrent FreeRTOS tasks distributed across the dual cores of the ESP32-S3 CPU.
+3. **Execution**: The main CPU loop in [main.cpp](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/main.cpp) remains idle except for toggling a heartbeat LED, letting FreeRTOS manage scheduling and resource locks.
 
 ---
 
 ## 3. Core Task Multitasking Design (FreeRTOS)
 
-To ensure real-time alert responsiveness and prevent slow operations (like cellular registration) from blocking sensor sampling, the workload is split as follows:
+To ensure real-time alert responsiveness and prevent blocking I/O (such as cellular registration and network retries) from stalling sensor sampling, the multitasking architecture separates concerns into tasks with designated priorities and core affinity:
 
 ```
-                  ┌──────────────────────────────────────────┐
-                  │               ESP32-S3 CPU               │
-                  └────────────────────┬─────────────────────┘
-                                       │
-            ┌──────────────────────────┴──────────────────────────┐
-            ▼ (Core 0 - Communications & UI)                      ▼ (Core 1 - Real-Time Sensors)
- ┌───────────────────────────────────────┐             ┌───────────────────────────────────────┐
- │ vCellularTelemetryTask [Priority 2]   │             │ vSensorSamplingTask [Priority 3]      │
- │  - Network Registration & CSQ Caching │             │  - Reads Temperature & Humidity       │
- │  - GNSS Location Queries              │             │  - Reads Acceleration & Vibration     │
- │  - HTTP JSON Payloads                 │             │  - Calculates Tilt Vector & Checks    │
- └──────────────────┬────────────────────┘             └──────────────────┬────────────────────┘
-                    │                                                     │
- ┌──────────────────▼────────────────────┐                                │ Sends Struct
- │ vUserInterfaceTask [Priority 1]       │                                ▼
- │  - Push Button Polling (GPIO 21)      │             ┌───────────────────────────────────────┐
- │  - OLED Page Rendering                │             │ vDataLoggingTask [Priority 2]         │
- │  - Screen Saver Idle Timeout (30s)    │             │  - Receives Telemetry via Queue       │
- └───────────────────────────────────────┘             │  - Appends to local SD CSV log (SPI)  │
-                                                       └───────────────────────────────────────┘
+                      ┌──────────────────────────────────────────┐
+                      │             ESP32-S3 CPU Cores           │
+                      └────────────────────┬─────────────────────┘
+                                           │
+                ┌──────────────────────────┴──────────────────────────┐
+                ▼ (Core 0 - Communications & UI)                      ▼ (Core 1 - Real-Time Sensors)
+     ┌───────────────────────────────────────┐             ┌───────────────────────────────────────┐
+     │ vCellularTelemetryTask [Priority 2]   │             │ vSensorSamplingTask [Priority 3]      │
+     │  - Network Registration & CSQ Caching │             │  - Reads Temperature & Humidity       │
+     │  - GNSS Location Queries              │             │  - Reads Acceleration & Vibration     │
+     │  - HTTP JSON Payloads                 │             │  - Calculates Tilt Vector & Checks    │
+     └──────────────────┬────────────────────┘             └──────────────────┬────────────────────┘
+                        │                                                     │
+     ┌──────────────────▼────────────────────┐                                │ Sends Struct via
+     │ vUserInterfaceTask [Priority 1]       │                                │ Telemetry Queue
+     │  - Push Button Polling (GPIO 21)      │                                ▼
+     │  - OLED Page Rendering                │             ┌───────────────────────────────────────┐
+     │  - Screen Saver Idle Timeout (30s)    │             │ vDataLoggingTask [Priority 2]         │
+     └───────────────────────────────────────┘             │  - Receives Telemetry via Queue       │
+                                                           │  - Appends to local SD CSV log (SPI)  │
+                                                           └───────────────────────────────────────┘
 ```
 
 ### 1. `vSensorSamplingTask` (Core 1, Priority 3 - High)
-* **Frequency**: Runs periodically every `samplingIntervalMs` (e.g., 100ms).
-* **Role**: It takes `xI2CMutex`, queries SHT30 and ADXL345 raw registers, calculates tilt/vibration, packages data into a `TelemetryData` struct, and pushes it to `xTelemetryQueue` (with `xTicksToWait = 0` to prevent blocking). If an alert is detected (including thermal limits, shock, freefall, or tilt threshold), it signals `xAlertSemaphore`.
-* **Variable Safety**: It writes directly to the class variables (`temp`, `hum`, `ax`, etc.) so they are available for other tasks to read.
+* **Frequency**: Runs periodically every `samplingIntervalMs` (e.g., 2000ms normal / 500ms alert).
+* **Role**: It secures the physical I2C bus lock `xI2CMutex`, fetches environmental samples from the SHT30-D, and acceleration data from the ADXL345. It computes tilt angle and vibration RMS values.
+* **Notification**: It packages the telemetry parameters into a [TelemetryData](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/StateManager.h#L32) struct and pushes it to `xTelemetryQueue` (with `xTicksToWait = 0` to prevent sensor blockages). If a violation threshold is detected, it signals `xAlertSemaphore` to trigger an immediate server upload.
 
 ### 2. `vDataLoggingTask` (Core 1, Priority 2 - Medium)
 * **Frequency**: Event-driven (Blocks on `xTelemetryQueue` using `portMAX_DELAY`).
-* **Role**: Sleeps at 0% CPU until a telemetry struct is pushed into the queue. It then wakes up, grabs the latest thread-safe GPS coordinates, and appends the CSV data row to the SD Card over the SPI bus.
+* **Role**: Stays suspended at 0% CPU until a telemetry struct is pushed into `xTelemetryQueue`. Upon waking, it reads the latest cached GPS coordinates in a thread-safe manner and appends the CSV data row to the SD Card over the SPI bus.
 
 ### 3. `vCellularTelemetryTask` (Core 0, Priority 2 - Medium)
-* **Frequency**: Timed Timeout OR Emergency Signal.
-* **Role**: Blocks on `xSemaphoreTake(xAlertSemaphore, uploadIntervalMs)`. 
-  * If the semaphore is given (emergency alert), it wakes up **instantly**.
-  * If no alert occurs, it times out (periodic upload).
-  It verifies modem power, confirms network registration, queries GNSS location (saving it via `writeGPSThreadSafe`), caches connection status/signal strength, and uploads the JSON payload via HTTP.
+* **Frequency**: Timed Timeout OR Emergency Semaphore.
+* **Role**: Blocks on `xSemaphoreTake(xAlertSemaphore, uploadIntervalMs)`.
+  * **Emergency wake**: If `xAlertSemaphore` is given (emergency alert), it wakes up **instantly**.
+  * **Periodic wake**: If no alert occurs, it times out (periodic upload).
+  It powers on the A7670SA modem and GNSS transceivers (if asleep or powered off), verifies cellular network registration, retrieves GNSS location, syncs system time, and uploads the JSON payload via HTTP POST. It then executes the designated power-saving strategy (fully power off, low-power sleep, or keep active) based on the configured intervals.
 
 ### 4. `vUserInterfaceTask` (Core 0, Priority 1 - Low)
 * **Frequency**: Polls every 100ms.
-* **Role**: Checks the push button. If held for 3 seconds, it triggers `enterPowerOffMode()`. Otherwise, it keeps track of inactivity. It refreshes the OLED page using `oled_update_display()` every 1 second under `xI2CMutex`. If no button is pressed for 30 seconds, it shuts down OLED pixels (Screen Saver). If an alert is active, it wakes the screen up immediately.
+* **Role**: Polls the physical push button (GPIO 21). If held for $\ge 3\text{ seconds}$, it invokes `enterPowerOffMode()`. Otherwise, it handles screen savers (blanking the OLED display after 30 seconds of inactivity). If an alert is active, it wakes up the screen immediately. It refreshes the OLED pages every 1 second under the protection of `xI2CMutex` using cached network data to avoid UART blocks.
 
 ---
 
 ## 4. Synchronization & Thread Safety
 
-To prevent data corruption and resource conflicts across cores, the system uses five primitives:
+To prevent I/O conflicts and memory corruption across asynchronous cores, the system uses five synchronization primitives:
 
-1. **`xI2CMutex` (I2C Bus Lock)**: Protects the physical SDA/SCL lines. The I2C bus is shared by the SHT30, ADXL345, and SSD1306 OLED display. Every read/write operation is wrapped inside `xSemaphoreTake(xI2CMutex)` to prevent core collisions.
-2. **`xGPSMutex` (Coordinates Lock)**: Protects the GPS coordinate string variables (`lat`, `lon`). Core 0 (Cellular Task) writes coordinates, while Core 1 (Data Logging Task) reads coordinates. `readGPSThreadSafe` and `writeGPSThreadSafe` wrap these reads/writes to ensure consistency.
-3. **`xTelemetryQueue` (FIFO Data Transfer)**: Transfers data structures from the Sensor Task to the Data Logging Task. Pushes are non-blocking (`0` wait), while pops block until data is available (`portMAX_DELAY`).
-4. **`xAlertSemaphore` (Emergency Inter-Core Signal)**: An instant signaling path. It allows the high-priority sensor task on Core 1 to wake up the cellular upload task on Core 0 immediately when a crash or thermal threshold violation is caught.
-5. **AT Serial Cache**: The cellular task caches `netConnected` and `signalStrength` variables in memory, protecting `Serial1` from multi-task collisions.
-
----
-
-## 5. Threshold Decision & Alert Engine
-
-Alert evaluation happens at the sensor register level inside the sensor tasks (either during FSM poll or RTOS task loop):
-
-```
-Telemetry Sample ───►  [Thermal Guard] ──────► Temp >= High Limit ? ──► ALERT_TEMP_HI
-                 ├───►  [Thermal Guard] ──────► Temp <= Low Limit ?  ──► ALERT_TEMP_LO
-                 ├───►  [Shock Guard] ────────► Single Tap Register? ──► ALERT_SHOCK
-                 ├───►  [Free-Fall Guard] ────► Free-fall Register?  ──► ALERT_FREEFALL
-                 └───►  [Tilt Calculation] ───► Vector Angle > Thr?  ──► ALERT_TILT
-```
-
-* **SHT30 Alerting**: The driver configures SHT30 hardware alert registers on boot (`writeAlertHigh`/`writeAlertLow`). Inside `sht30_get_alert_cause`, the status register is read. If the alert bit is active, the measured value is matched against the `SHT30_CONFIG` limits to raise `ALERT_TEMP_HI`, `ALERT_TEMP_LO`, `ALERT_HUM_HI`, or `ALERT_HUM_LO`.
-* **ADXL345 Shock/Freefall**: Configured with hardware interrupts. Single-tap parameters (`durTap = 16ms`, `threshTap = 3.0g`) and free-fall parameters (`timeFF = 150ms`, `threshFF = 0.35g`) register directly inside the ADXL345 interrupt registers.
-* **ADXL345 Tilt Vector Math**: Calculated geometrically on every reading:
-  $$\text{Tilt Angle} = \arccos\left(\frac{z}{\sqrt{x^2 + y^2 + z^2}}\right) \times \frac{180}{\pi}$$
-  If the angle deviates from gravity by more than `adxlConfig.tiltThreshold` (e.g. 20 degrees), `ALERT_TILT` is appended to the alarm state. This comparison runs in both sequential FSM and multitasking continuous mode loops.
+1. **`xI2CMutex` (I2C Bus Lock)**: Protects the shared physical I2C bus (SDA/SCL on GPIOs 8/9). The bus is shared by the SHT30-D, ADXL345, and the SSD1306 OLED display. Every read/write operation is wrapped inside `xSemaphoreTake(xI2CMutex)` to prevent core collisions.
+2. **`xGPSMutex` (Coordinates Lock)**: Protects the global GPS coordinate string variables `lat` and `lon`. Core 0 (Cellular Task) writes coordinates, while Core 1 (Data Logging Task) reads them. Access is protected by the thread-safe functions `readGPSThreadSafe()` and `writeGPSThreadSafe()`.
+3. **`xTelemetryQueue` (FIFO Queue)**: Safely passes sensor structures from the high-priority sampler task on Core 1 to the data logging task on Core 1. It acts as an asynchronous buffer to ensure writing to the SPI SD Card does not block the sensor sampling loop.
+4. **`xAlertSemaphore` (Inter-Core Notification)**: A binary semaphore used to wake the cellular upload task on Core 0 immediately when a crash, thermal limit violation, or tilt threshold is caught on Core 1.
+5. **AT Serial Cache**: The cellular task caches connection parameters (`netConnected` and `signalStrength`) in memory, protecting the physical UART (`Serial1`) from access conflicts by other threads.
 
 ---
 
-## 6. Wakeup & Sleep State Management
+## 5. Peripherals, Drivers, and Internal Algorithms
 
-To conserve power in remote environments, the system manages boot causes and register caching:
+### 5.1 Environmental Sensor: SHT30-D
+* **Initialization**: Inside [SHT30D_Manager.cpp](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/SHT30D_Manager.cpp), [sht30_init](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/SHT30D_Manager.cpp#L12) configures GPIO 6 as an input pin. It starts the SHT30-D in periodic mode at 10Hz with high repeatability (`periodicStart`).
+* **Hardware Alert Thresholds**: Writes hardware limits to the sensor registers.
+  * High-limit set: $37.0^\circ\text{C}$ / $85.0\%\text{ RH}$
+  * High-limit clear: $35.0^\circ\text{C}$ / $80.0\%\text{ RH}$
+  * Low-limit set: $29.0^\circ\text{C}$ / $65.0\%\text{ RH}$
+  * Low-limit clear: $31.0^\circ\text{C}$ / $70.0\%\text{ RH}$
+* **Alert Resolution**: If a hardware alarm triggers, the SHT30-D latches the physical `ALERT` pin (GPIO 6) HIGH. To clear the latch and prevent interrupt bootloops, the state machine calls `sht30_clear_alerts()` which sends the clear status command (`clearAll`) and a break command (`sht30_soft_reset()`) before entering sleep.
 
-1. **Dynamic EXT1 Wakeup Mask (Deep Sleep Wakeup)**:
-   In `MODE_LARGE_INTERVAL`, before entering deep sleep, the ESP32 configures `esp_sleep_enable_ext1_wakeup()`. The wakeup bitmask is dynamically constructed based on whether the sensors were successfully initialized (`adxlInitialized` and `shtInitialized`). If a sensor is disconnected or missing, its corresponding GPIO is excluded from the wakeup mask. This prevents floating input pins from causing infinite bootloops during sleep.
-2. **SHT30 Pull-Up / Latch Suppression**:
-   SHT30 breakout boards typically contain physical onboard pull-up resistors on the `ALERT` pin. When the SHT30 is stopped (using Break command `0x3093`) or soft-reset, its internal pin driver goes into a high-impedance (floating) state, allowing the pull-up resistor to pull the line HIGH and instantly wake the ESP32.
-   To bypass this conflict, the system keeps the SHT30 in active periodic mode during deep sleep, but writes temporary "safe" limits (100°C / 100% RH) and clears the status register. The SHT30's active push-pull driver remains enabled and drives the `ALERT` pin LOW (0V), overriding the pull-up and keeping the ESP32 asleep cleanly.
-3. **Wakeup Register Caching**:
-   When waking from Deep Sleep, the drivers must be re-initialized. However, re-initializing the sensors resets their interrupt status registers.
-   To bypass this, `doInit()` checks the wakeup source *before* running sensor setups. If woken by an external pin, it queries the I2C registers immediately and caches them in RTC-safe RAM (`savedAdxlInterrupt`/`savedShtStatus`). The subsequent poll uses these cached registers to report the exact trigger reason.
-4. **Push-Button Power Off**:
-   When the button is held for 3 seconds, `enterPowerOffMode()` shuts down the GSM transceivers, OLED display, and sensor interrupts. It configures the push button pin (GPIO 21) as an `ext0` wakeup pin and calls `esp_deep_sleep_start()`. The device enters a 5µA sleep state until the button is pressed again, initiating a clean reboot.
+### 5.2 Accelerometer: ADXL345
+* **Initialization**: The sensor is configured for Full-Resolution mode, +/-16g range (`0x0B`). The output data rate (ODR) is configured to 100Hz in low-power mode (`0x1A`). 
+* **Hardware Interrupt Config**: Single-tap (shock) parameters are set with a threshold of $3.0\text{ g}$ (`threshTap`) and duration of $16\text{ ms}$ (`durTap`). Free-fall parameters are set with a threshold of $0.35\text{ g}$ (`threshFF`) and time of $150\text{ ms}$ (`timeFF`). Interrupts are enabled and routed to `INT1` (GPIO 4).
+* **Vibration Analysis Algorithm**: Implemented in software by sampling the sensor 15 times at 5ms intervals. It calculates the Root Mean Square (RMS) deviation of the combined acceleration vector to isolate dynamic AC acceleration components from static Earth gravity:
+  $$\text{Mean Magnitude } (\mu) = \frac{1}{N} \sum_{i=1}^{N} \sqrt{x_i^2 + y_i^2 + z_i^2}$$
+  $$\text{Vibration RMS} = \sqrt{\frac{1}{N} \sum_{i=1}^{N} (\sqrt{x_i^2 + y_i^2 + z_i^2} - \mu)^2}$$
+* **Tilt Vector Algorithm**: The tilt deviation relative to gravity is computed mathematically on every sample:
+  $$\text{Tilt Angle } (\theta) = \arccos\left(\frac{z}{\sqrt{x^2 + y^2 + z^2}}\right) \times \frac{180}{\pi}$$
+  If $\theta > \text{tiltThreshold}$ (configured to $20.0^\circ$), the `ALERT_TILT` alarm flag is active.
+
+### 5.3 Cellular & GNSS: A7670SA
+* **Robust Power-On Sequence**: Implemented in [A7670SA_Manager.cpp](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/A7670SA_Manager.cpp). It pulls the cellular sleep pin (DTR) LOW to wake the UART. It then tests responsiveness by sending `AT` commands. If unresponsive for 5 seconds, it toggles the `PWRKEY` pin with a 1-second pulse to power cycle the modem.
+* **Network & GPRS Configuration**: Configures GPRS network profiles using the APN configured in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h) (`AT+CGDCONT=1,"IP","mobitel"`). It queries registration status using `AT+CREG?` and `AT+CEREG?` to handle circuit-switched and LTE packet domains.
+* **Location Fix Fallback Logic**:
+  1. **Primary GNSS Fix**: Powers on GNSS (`AT+CGNSSPWR=1`) and queries positioning coordinates using `AT+CGNSSINFO`. It parses standard NMEA latitude and longitude sentences and converts them to decimal degrees, validating the fix type (requires prefix `2` for 2D or `3` for 3D fix).
+  2. **Secondary Cell-Tower Triangulation**: If GNSS lacks a line-of-sight satellite fix, the driver falls back to Location-Based Services (LBS) via `AT+CLBS=1,1`. It triangulates the latitude and longitude using cell tower IDs and signal strengths.
+  3. **Default Location Fallback**: If both primary GNSS and secondary cell-tower triangulation fail to yield a valid fix, the State Manager writes the application-wide configuration defaults `DEFAULT_LATITUDE` and `DEFAULT_LONGITUDE` (defined in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h)) to the thread-safe coordinate caches to guarantee data uniformity across logs and server payloads.
+* **NITZ Clock Sync**: Syncs the ESP32 internal system time with the cellular network using the NITZ time command `AT+CCLK?`. It parses the timestamp and timezone offset, converts it to a UTC epoch, and configures the ESP32 RTC using `settimeofday()`.
+* **HTTP POST Upload**:
+  1. Activates the network connection context via `AT+CGACT=1,1`.
+  2. Initializes the HTTP client via `AT+HTTPINIT`.
+  3. Sets connection parameters and binds context 1 (`AT+HTTPPARA="CID",1`).
+  4. Specifies payload size via `AT+HTTPDATA` and waits for the modem `DOWNLOAD` prompt.
+  5. Transmits the JSON telemetry payload directly.
+  6. Submits the POST request via `AT+HTTPACTION=1` and evaluates the HTTP status code (success if $2xx$).
+  7. Closes the session cleanly via `AT+HTTPTERM`.
+
+### 5.4 SD Card Reader
+* **Initialization**: Configures the SPI interface using the custom pins defined in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h) and mounts the file system.
+* **File Appending**: Appends data rows to the CSV log. It verifies card presence via `SD.cardType()` before opening files. If the destination log file `/sensor_log.csv` is missing, it creates the file and writes the CSV header.
+
+### 5.5 OLED Display: SSD1306
+* **Page-Cycling Algorithm**:
+  To protect the OLED from screen burn-in and display multi-dimensional data, the display cycles between four pages:
+  * `PAGE_ENVIRONMENTAL`: Temperature and Humidity.
+  * `PAGE_MOTION`: Real-time X/Y/Z acceleration, vibration RMS, and tilt angle.
+  * `PAGE_ALERTS`: Shows active alerts if thresholds are exceeded.
+  * `PAGE_NETWORK`: Cellular carrier registration, signal strength in CSQ (0-31), and a 5-bar signal indicator.
+* **Alert display behavior**:
+  * **No Alerts Active**: Cycles between `PAGE_ENVIRONMENTAL` and `PAGE_MOTION` every 5 seconds (`PAGE_GENERAL_SWITCH_INTERVAL`).
+  * **Alerts Active**: Displays the `PAGE_ALERTS` screen immediately for 5 seconds (`PAGE_ALERT_SWITCH_INTERVAL`), then cycles to `PAGE_ENVIRONMENTAL` and `PAGE_MOTION` for 2 seconds each, before returning to the alert screen to ensure warning visibility.
+* **Screen Saver**: If no user interaction (button press or sensor alert) occurs for 30 seconds (`SCREEN_TIMEOUT_MS`), the screen goes to sleep (`SSD1306_DISPLAYOFF`) to save power.
+
+---
+
+## 6. Data Schemas & Payload Specifications
+
+### 6.1 SD Card CSV Log Schema
+Telemetry is logged locally in the following format:
+```csv
+UTC_Time,Timestamp_MS,Temperature_C,Humidity_Percent,Accel_X,Accel_Y,Accel_Z,Latitude,Longitude,Alert_Flags,Shock_Active,Freefall_Active,Tilt_Active
+2026-06-30T15:10:45Z,124850,26.40,68.50,0.112,-0.045,9.802,6.9271,79.8612,0,0,0,0
+```
+
+### 6.2 HTTP JSON Telemetry Payload
+The cellular module uploads a standard JSON structure to the server:
+```json
+{
+  "device_id": "Your_Device_ID_Here",
+  "api_key": "Your_API_Key_Here",
+  "timestamp": "2026-06-30T15:10:45Z",
+  "temp": 26.40,
+  "hum": 68.50,
+  "shock_x": 0.112,
+  "shock_y": -0.045,
+  "shock_z": 9.802,
+  "vibration": 0.015,
+  "tilt": 1.250,
+  "lat": 6.927123,
+  "lon": 79.861234,
+  "flags": []
+}
+```
+If alerts are active, the `"flags"` array contains one or more alarm strings: `"TEMP_HI"`, `"TEMP_LO"`, `"HUM_HI"`, `"HUM_LO"`, `"SHOCK"`, `"FREEFALL"`, or `"TILT"`.
+
+---
+
+## 7. Wakeup & Sleep State Management
+
+### 7.1 Boot Cause Evaluation
+On boot, [doInit](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L191) queries the ESP32 reset reason using `esp_sleep_get_wakeup_cause()` to determine the start trigger:
+* **EXT1 (Sensor Wakeup)**: Woken up by a sensor interrupt. The system reads the wakeup status bitmask (`esp_sleep_get_ext1_wakeup_status()`).
+  * If the bitmask indicates `ADXL_INT1_PIN` (GPIO 4), it queries the ADXL345 interrupt source register over I2C and caches the value in `savedAdxlInterrupt` before the initialization clears the sensor register.
+  * If the bitmask indicates `SHT_ALERT_PIN` (GPIO 6), it sets the RTC-safe variable `rtcShtAlertTriggered` to true.
+* **EXT0 (Button Wakeup)**: Woken up by a push-button press (GPIO 21). In sequential FSM mode, it polls the pin for 5 seconds; if the button remains pressed, it assumes a manual shutdown request and powers down.
+* **Timer Wakeup**: Woken by the internal RTC timer when the sleep interval expires.
+
+### 7.2 Dynamic EXT1 Wakeup Mask
+To prevent disconnected or floating sensor pins from causing infinite bootloops, the wakeup mask is constructed dynamically.
+During [configureDeepSleepWakeups](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L638):
+* `ADXL_INT1_PIN` (GPIO 4) is added to the EXT1 wakeup mask only if `adxlInitialized` is true.
+* `SHT_ALERT_PIN` (GPIO 6) is added to the EXT1 wakeup mask only if `shtInitialized` is true.
+* The system calls `esp_sleep_enable_ext1_wakeup(ext1_bitmask, ESP_EXT1_WAKEUP_ANY_HIGH)`.
+
+### 7.3 SHT30 Pull-Up and Latch Suppression
+The SHT30-D breakout boards often include physical pull-up resistors on the `ALERT` line. When the sensor is reset or stopped, the pin enters a high-impedance state, allowing the pull-up to pull the line HIGH and trigger an instant wake-up.
+To prevent this, the firmware keeps the SHT30-D running during deep sleep but temporarily writes high limits ($100.0^\circ\text{C}$ temp / $100.0\%$ humidity) to the registers. The sensor's active internal push-pull drivers remain enabled and pull the pin LOW (0V), preventing false wake-ups.
+
+### 7.4 Push-Button Manual Power Off
+When the user holds the push button for 3 seconds:
+1. `enterPowerOffMode()` shuts down the cellular modem and GPS.
+2. It sends I2C commands to disable SHT30-D alerts and clears the ADXL345 interrupt enable register (`REG_INT_ENABLE = 0x00`).
+3. It displays a "SYSTEM POWER OFF" message on the OLED and turns the display off.
+4. It waits until the button is released and remains HIGH for 200ms (debounce).
+5. It disables all wakeup sources except EXT0 (Push Button on GPIO 21, active LOW).
+6. It locks the GSM `PWRKEY` pin LOW using RTC GPIO configurations to prevent the modem from turning on during sleep.
+7. It calls `esp_deep_sleep_start()`, putting the gateway into a $5\mu\text{A}$ sleep state until the button is pressed again to trigger a reboot.
+
+---
+
+## 8. Dynamic Configuration Validation Logic
+
+To prevent configuration errors (such as selecting a sleep interval that is too short for cellular power-cycling) from causing excessive battery drain or system instability, the system runs [validateAndCorrectConfig](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L86) on startup:
+
+### 8.1 GSM Sleep Strategy Auto-Selection
+In `MODE_LARGE_INTERVAL`, the optimal GSM power-saving strategy is calculated based on the configured `samplingIntervalMs`:
+
+1. **`GsmSleepStrategy::POWER_OFF`** (Modem fully shuts down during sleep):
+   * *Condition*: `samplingIntervalMs` $\ge 30\text{ seconds}$ (`CYCLE_TIME_GSM_OFF_MS`).
+   * *Rationale*: Provides maximum power savings (0mA modem draw) since there is enough time to boot and register on the network during the next cycle.
+2. **`GsmSleepStrategy::SLEEP`** (Modem enters UART sleep mode):
+   * *Condition*: $30\text{ seconds} >$ `samplingIntervalMs` $\ge 15\text{ seconds}$ (`CYCLE_TIME_GSM_SLEEP_MS`).
+   * *Rationale*: Puts the modem into a low-power sleep state without shutting it down, allowing fast wake-ups and handshakes.
+3. **`GsmSleepStrategy::KEEP_ON`** (Modem remains fully active):
+   * *Condition*: $15\text{ seconds} >$ `samplingIntervalMs` $\ge 5\text{ seconds}$ (`CYCLE_TIME_GSM_ON_MS`).
+   * *Rationale*: Keeps the modem fully active to allow immediate uploads since the sleep duration is too short to justify power savings.
+4. **Fallback to Continuous Mode**:
+   * *Condition*: `samplingIntervalMs` $< 5\text{ seconds}$ (`CYCLE_TIME_GSM_ON_MS`).
+   * *Rationale*: The sleep interval is too short for deep sleep cycle overhead. The system automatically switches `config.mode` to `SystemMode::MODE_CONTINUOUS`.
+
+### 8.2 Interval Corrections
+In `MODE_CONTINUOUS`, if the upload interval is configured to be faster than the sensor sampling rate:
+* The system enforces `uploadIntervalMs = samplingIntervalMs` to prevent empty upload cycles.
+
+---
+
+## 9. Firmware Working Principle Flow Diagram
+
+The flowchart below illustrates the complete execution logic from a cold boot, detailing configuration validation, profile path branch, and the loops for both sequential and multitasking modes:
+
+```mermaid
+flowchart TD
+    %% Start
+    Start([Cold Boot / Wakeup]) --> InitRegisters[Clear RTC Interrupt Latches]
+    InitRegisters --> ReadWakeup[Read wakeup cause: esp_sleep_get_wakeup_cause]
+    
+    ReadWakeup --> WakeupCheck{Wakeup cause?}
+    WakeupCheck -->|EXT1 Sensor Alert| CacheSensors[Read & Cache Sensor registers: savedAdxlInterrupt / rtcShtAlertTriggered]
+    WakeupCheck -->|EXT0 Button Wake| CheckManualShutdown{Btn held 5s in Large Interval?}
+    WakeupCheck -->|Timer / Power On| RunInit[Run standard I2C, SPI, & OLED setups]
+    
+    CacheSensors --> RunInit
+    CheckManualShutdown -->|Yes| PowerOff[Call enterPowerOffMode & Deep Sleep]
+    CheckManualShutdown -->|No| RunInit
+    
+    RunInit --> ValidateConfig[Run validateAndCorrectConfig]
+    ValidateConfig --> ModeBranch{Profile Mode?}
+    
+    %% Sequential Profile A
+    ModeBranch -->|MODE_LARGE_INTERVAL| FSM_Poll[doPoll: Sample environmental & motion sensors]
+    FSM_Poll --> FSM_Log[doLog: Append row to SD Card CSV]
+    FSM_Log --> FSM_Comm[doCommunicate: Power ON GSM, wait for network, get GPS/Triangulation fix, HTTP POST]
+    FSM_Comm --> FSM_Sleep[doSleep: Set temporary safe thresholds on SHT30, clear interrupts, set EXT1/EXT0/Timer wake, enter Deep Sleep]
+    FSM_Sleep --> DeepSleepState[[Deep Sleep: CPU OFF, GSM SLEEP/OFF]]
+    DeepSleepState -->|Wakeup Event| Start
+    
+    %% Multitasking Profile B
+    ModeBranch -->|MODE_CONTINUOUS| RTOS_Init[Create Mutexes: xI2CMutex, xGPSMutex\nCreate Queue: xTelemetryQueue\nCreate Semaphore: xAlertSemaphore]
+    RTOS_Init --> RTOS_Tasks[Spawn 4 Tasks on Core 0 & Core 1]
+    
+    subgraph Core 1 [Core 1 - Sensor Sampling & Logging]
+        direction TB
+        Task1[vSensorSamplingTask: Priority 3] -->|vTaskDelay| PollSensors[Lock xI2CMutex: read SHT30 & ADXL345]
+        PollSensors --> CheckAlarm{Thresholds exceeded?}
+        CheckAlarm -->|Yes| SetAlert[Set Alert Flag & Give xAlertSemaphore]
+        CheckAlarm -->|No| PackTelemetry[Package readings into TelemetryData]
+        SetAlert --> PackTelemetry
+        PackTelemetry --> PushQueue[Push TelemetryData to xTelemetryQueue]
+        PushQueue --> Task1
+        
+        Task2[vDataLoggingTask: Priority 2] --> BlockQueue[Block on xTelemetryQueue: portMAX_DELAY]
+        BlockQueue --> ReceiveQueue{Data received?}
+        ReceiveQueue -->|Yes| LogSD[Lock xGPSMutex: read lat/lon & write CSV to SD]
+        LogSD --> BlockQueue
+    end
+    
+    subgraph Core 0 [Core 0 - Communications & UI]
+        direction TB
+        Task3[vCellularTelemetryTask: Priority 2] --> BlockAlert[Block on xAlertSemaphore: uploadIntervalMs timeout]
+        BlockAlert --> WakeModem[Wake/Power ON GSM and GNSS]
+        WakeModem --> RegisterNet[Register on network & cache CSQ signal]
+        RegisterNet --> TimeSync[Sync system clock with NITZ]
+        TimeSync --> GetGPS[Query GPS or LBS cell triangulation location]
+        GetGPS --> SaveGPS[Lock xGPSMutex: write lat/lon]
+        SaveGPS --> PostServer[HTTP POST JSON telemetry payload]
+        PostServer --> SleepModem[Apply power-saving strategy: SLEEP/POWER_OFF/KEEP_ON]
+        SleepModem --> BlockAlert
+        
+        Task4[vUserInterfaceTask: Priority 1] --> PollButton[Poll Push Button: active LOW]
+        PollButton --> BtnHold{Held >= 3s?}
+        BtnHold -->|Yes| CallOff[Call enterPowerOffMode & Deep Sleep]
+        BtnHold -->|No| CheckActivity[Update screensaver timer]
+        CheckActivity --> RenderOLED[Lock xI2CMutex: refresh OLED pages every 1s]
+        RenderOLED --> ScreenSaver{Inactivity >= 30s?}
+        ScreenSaver -->|Yes| DisplayOff[OLED display OFF]
+        ScreenSaver -->|No| DelayUI[vTaskDelay 100ms]
+        DisplayOff --> DelayUI
+        DelayUI --> PollButton
+    end
+    
+    RTOS_Tasks --> Core 1
+    RTOS_Tasks --> Core 0

@@ -49,11 +49,14 @@
 
 
 // --- NETWORK CONNECTIVITY ---
-#define SERVER_URL "https://webhook.site/584dbf84-c836-458d-a048-91ebd9651747"
-#define DEVICE_ID "Your_Device_ID_Here"
-#define API_KEY "Your_API_Key_Here"
+#define SERVER_URL "https://webhook.site/443bf583-3d25-4dfd-9b75-0901bbe4deaf"
+#define DEVICE_ID "TRK-2544"
+#define API_KEY "YKsfzCEIgYssPRlM6ALEny7Lvu40myQMdP4xtLRgfB4"
 #define MOBILE_NUMBER "+94771234567"
 #define GSM_APN "mobitel"
+#define DEFAULT_LATITUDE "6.79664"
+#define DEFAULT_LONGITUDE "79.90118"
+#define GSM_HTTP_HEADERS "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 
 
 // --- System-wide Alert Bitmasks ---

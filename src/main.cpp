@@ -20,11 +20,11 @@ void setup() {
     // Initialize standard status LED pin
     pinMode(LED_PIN, OUTPUT);
     digitalWrite(LED_PIN, LOW);
-    config.mode = SystemMode::MODE_CONTINUOUS; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
+    config.mode = SystemMode::MODE_LARGE_INTERVAL; // Explicitly choose SystemMode::MODE_LARGE_INTERVAL or SystemMode::MODE_CONTINUOUS
     
     // --- Configure intervals & features ---
-    config.samplingIntervalMs  = 100;    // Poll sensors every 30 seconds
-    config.uploadIntervalMs    = 10000;  // Upload telemetry every 30 seconds
+    config.samplingIntervalMs  = 30000;    // Poll sensors every 30 seconds
+    config.uploadIntervalMs    = 30000;  // Upload telemetry every 30 seconds
     config.activeMonitorTimeMs = 60000;   // Keep-awake duration after alert
     config.enableSDLogging     = true;
     config.enableOLED          = true;

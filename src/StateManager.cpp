@@ -452,8 +452,8 @@ void StateManager::doCommunicate() {
     
     // If GSM is initialized, retrieve GPS location first before sending
     if (gsmInitialized) {
-        String currentLat = "0.0";
-        String currentLon = "0.0";
+        String currentLat = DEFAULT_LATITUDE;
+        String currentLon = DEFAULT_LONGITUDE;
         if (gsm->getGPSLocation(currentLat, currentLon)) {
             writeGPSThreadSafe(currentLat, currentLon);
             Serial.printf("[FSM GPS] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
@@ -461,7 +461,8 @@ void StateManager::doCommunicate() {
             writeGPSThreadSafe(currentLat, currentLon);
             Serial.printf("[FSM Triangulation] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
         } else {
-            Serial.println("[FSM Location] No fix obtained.");
+            writeGPSThreadSafe(DEFAULT_LATITUDE, DEFAULT_LONGITUDE);
+            Serial.println("[FSM Location] No fix obtained. Setting to default coordinates.");
         }
     }
     
@@ -478,7 +479,7 @@ void StateManager::doCommunicate() {
         );
         
         Serial.println("[FSM] Uploading HTTP Payload...");
-        bool success = gsm->sendHTTPPost(SERVER_URL, "", payload);
+        bool success = gsm->sendHTTPPost(SERVER_URL, GSM_HTTP_HEADERS, payload);
         
         if (success) {
             Serial.println("[FSM] HTTP Upload Successful.");
@@ -946,8 +947,8 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
         self->gsm->syncSystemTimeWithNetwork();
 
         // Query GPS coordinates from modem and write them thread-safely
-        String currentLat = "0.0";
-        String currentLon = "0.0";
+        String currentLat = DEFAULT_LATITUDE;
+        String currentLon = DEFAULT_LONGITUDE;
         if (self->gsm->getGPSLocation(currentLat, currentLon)) {
             self->writeGPSThreadSafe(currentLat, currentLon);
             Serial.printf("[CommTask GPS] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
@@ -955,7 +956,8 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
             self->writeGPSThreadSafe(currentLat, currentLon);
             Serial.printf("[CommTask Triangulation] Location acquired: %s, %s\n", currentLat.c_str(), currentLon.c_str());
         } else {
-            Serial.println("[CommTask GPS] No fix obtained.");
+            self->writeGPSThreadSafe(DEFAULT_LATITUDE, DEFAULT_LONGITUDE);
+            Serial.println("[CommTask GPS] No fix obtained. Setting to default coordinates.");
         }
 
         // Read the latest thread-safe coordinates
@@ -974,7 +976,7 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
 
         // Send HTTP POST request to the server
         Serial.println("[CommTask] Uploading HTTP Payload...");
-        bool success = self->gsm->sendHTTPPost(SERVER_URL, "", payload);
+        bool success = self->gsm->sendHTTPPost(SERVER_URL, GSM_HTTP_HEADERS, payload);
         if (success) {
             Serial.println("[CommTask] HTTP Upload Successful.");  
             self->lastUploadTime = millis();
