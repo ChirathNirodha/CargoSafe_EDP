@@ -145,7 +145,7 @@ To prevent I/O conflicts and memory corruption across asynchronous cores, the sy
 
 1. **`xI2CMutex` (I2C Bus Lock)**: Protects the shared physical I2C bus (SDA/SCL on GPIOs 8/9). The bus is shared by the SHT30-D, ADXL345, and the SSD1306 OLED display. Every read/write operation is wrapped inside `xSemaphoreTake(xI2CMutex)` to prevent core collisions.
 2. **`xGPSMutex` (Coordinates Lock)**: Protects the global GPS coordinate string variables `lat` and `lon`. Core 0 (Cellular Task) writes coordinates, while Core 1 (Data Logging Task) reads them. Access is protected by the thread-safe functions `readGPSThreadSafe()` and `writeGPSThreadSafe()`.
-3. **`xTelemetryQueue` (FIFO Queue)**: Safely passes sensor structures from the high-priority sampler task on Core 1 to the data logging task on Core 1. It acts as an asynchronous buffer to ensure writing to the SPI SD Card does not block the sensor sampling loop.
+3. **`xTelemetryQueue` (FIFO Queue)**: Safely passes sensor structures from the high-priority sampler task on Core 1 to the data logging task on Core 1. It acts as an asynchronous buffer to ensure writing to the SPI SD Card does not block the sensor sampling loop. To prevent heap corruption and use-after-free pointer corruption, the timestamp parameter inside [TelemetryData](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/StateManager.h#L32) is stored as a fixed-size `char[25]` array instead of an Arduino `String` object, ensuring the queue performs a complete self-contained binary copy.
 4. **`xAlertSemaphore` (Inter-Core Notification)**: A binary semaphore used to wake the cellular upload task on Core 0 immediately when a crash, thermal limit violation, or tilt threshold is caught on Core 1.
 5. **AT Serial Cache**: The cellular task caches connection parameters (`netConnected` and `signalStrength`) in memory, protecting the physical UART (`Serial1`) from access conflicts by other threads.
 
@@ -169,7 +169,9 @@ To prevent I/O conflicts and memory corruption across asynchronous cores, the sy
   $$\text{Mean Magnitude } (\mu) = \frac{1}{N} \sum_{i=1}^{N} \sqrt{x_i^2 + y_i^2 + z_i^2}$$
   $$\text{Vibration RMS} = \sqrt{\frac{1}{N} \sum_{i=1}^{N} (\sqrt{x_i^2 + y_i^2 + z_i^2} - \mu)^2}$$
 * **Tilt Vector Algorithm**: The tilt deviation relative to gravity is computed mathematically on every sample:
-  $$\text{Tilt Angle } (\theta) = \arccos\left(\frac{z}{\sqrt{x^2 + y^2 + z^2}}\right) \times \frac{180}{\pi}$$
+  $$\theta_{raw} = \arccos\left(\frac{z}{\sqrt{x^2 + y^2 + z^2}}\right) \times \frac{180}{\pi}$$
+  To zero the resting baseline tilt offset (e.g., due to mounting angles), a static offset `TILT_OFFSET` (defined in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h)) is subtracted:
+  $$\theta = \max(0.0, \theta_{raw} - \text{TILT\_OFFSET})$$
   If $\theta > \text{tiltThreshold}$ (configured to $20.0^\circ$), the `ALERT_TILT` alarm flag is active.
 
 ### 5.3 Cellular & GNSS: A7670SA

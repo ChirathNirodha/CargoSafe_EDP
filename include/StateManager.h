@@ -36,7 +36,7 @@ struct TelemetryData {
     float tilt;
     float vibration;
     uint8_t alertState;
-    String timestamp;
+    char timestamp[25];
 };
 
 enum class GsmSleepStrategy {

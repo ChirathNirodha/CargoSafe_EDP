@@ -100,20 +100,4 @@
     - Use standard libraries for the rest of the sensors and modules
 5. Implement the 
 
-curl -X POST "https://cargosafe-v2.vercel.app/api/telemetry" \
-      -H "Content-Type: application/json" \
-      -d '{
-      "device_id": "TRK-2544",
-      "api_key": "YKsfzCEIgYssPRlM6ALEny7Lvu40myQMdP4xtLRgfB4",
-      "timestamp": "2026-07-02T02:30:00Z",
-      "temp": 26.40,
-      "hum": 68.50,
-      "shock_x": 0.112,
-      "shock_y": -0.045,
-      "shock_z": 9.802,
-      "vibration": 0.015,
-      "tilt": 1.250,
-      "lat": 0.0,
-      "lon": 0.0,
-      "flags": []
-    }'
+curl -i -X POST "https://devicemanager.enetlk.com/telemetry_relay.php" -H "Content-Type: application/json" -d '{"device_id": "TRK-2544", "api_key": "YKsfzCEIgYssPRlM6ALEny7Lvu40myQMdP4xtLRgfB4", "timestamp": "2026-07-02T08:04:00Z", "temp": 29.81, "hum": 76.94, "shock_x": 0.421, "shock_y": -0.765, "shock_z": 8.529, "vibration": 0.314, "tilt": 5.844, "lat": 6.79664, "lon": 79.90118, "flags": []}'

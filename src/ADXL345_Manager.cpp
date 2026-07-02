@@ -160,6 +160,10 @@ float adxl345_calculate_tilt(float x, float y, float z) {
     if (cosTheta < -1.0f) cosTheta = -1.0f;
 
     float tilt = acos(cosTheta) * (180.0f / M_PI);
+#ifdef TILT_OFFSET
+    tilt -= TILT_OFFSET;
+    if (tilt < 0.0f) tilt = 0.0f;
+#endif
     return tilt;
 }
 

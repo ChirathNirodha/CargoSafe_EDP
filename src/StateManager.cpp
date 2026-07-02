@@ -240,7 +240,7 @@ void StateManager::doInit() {
             unsigned long pressStart = millis();
             bool isLongPress = true;
             
-            while (millis() - pressStart < 5000) {
+            while (millis() - pressStart < 3000) {
                 if (digitalRead(PUSH_BUTTON_PIN) == HIGH) { // Button was released early
                     isLongPress = false;
                     break;
@@ -826,16 +826,17 @@ void StateManager::vSensorSamplingTask(void* pvParameters){
         unsigned long sampleTimeMillis = millis();
         String sampleTimeUTC = getUTCFormattedTime(getSampleUTCEpoch(sampleTimeMillis));
 
-        // 6. Packagea data into TelemetryData struct and send to queue
+        // 6. Package data into TelemetryData struct and send to queue
         TelemetryData telemetry = {
             .temp = localTemp,
             .hum = localHum,
             .ax = localAx, .ay = localAy, .az = localAz,
             .tilt = localTilt,
             .vibration = localVibration,
-            .alertState = localAlertState,
-            .timestamp = sampleTimeUTC
+            .alertState = localAlertState
         };
+        strncpy(telemetry.timestamp, sampleTimeUTC.c_str(), sizeof(telemetry.timestamp) - 1);
+        telemetry.timestamp[sizeof(telemetry.timestamp) - 1] = '\0';
 
         if (self->xTelemetryQueue != NULL) {
             xQueueSend(self->xTelemetryQueue, &telemetry, 0);
