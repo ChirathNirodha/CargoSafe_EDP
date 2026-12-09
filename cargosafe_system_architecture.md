@@ -190,6 +190,14 @@ To prevent I/O conflicts and memory corruption across asynchronous cores, the sy
   5. Transmits the JSON telemetry payload directly.
   6. Submits the POST request via `AT+HTTPACTION=1` and evaluates the HTTP status code (success if $2xx$).
   7. Closes the session cleanly via `AT+HTTPTERM`.
+* **HTTP GET Configuration Sync**:
+  1. Activates the network connection context via `AT+CGACT=1,1`.
+  2. Initializes the HTTP client via `AT+HTTPINIT`.
+  3. Sets the configuration GET URL via `AT+HTTPPARA="URL",...`.
+  4. Binds context 1 (`AT+HTTPPARA="CID",1`) and sets user headers.
+  5. Executes the GET request via `AT+HTTPACTION=0` and evaluates the HTTP status code (success if $2xx$).
+  6. Reads the response JSON body using `AT+HTTPREAD=0,<dataLen>`.
+  7. Closes the session cleanly via `AT+HTTPTERM`.
 
 ### 5.4 SD Card Reader
 * **Initialization**: Configures the SPI interface using the custom pins defined in [config.h](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/include/config.h) and mounts the file system.
@@ -274,7 +282,7 @@ When the user holds the push button for 3 seconds:
 
 ---
 
-## 8. Dynamic Configuration Validation Logic
+## 8. Dynamic Configuration Validation & Web Syncing Logic
 
 To prevent configuration errors (such as selecting a sleep interval that is too short for cellular power-cycling) from causing excessive battery drain or system instability, the system runs [validateAndCorrectConfig](file:///Users/chirathnirodha/Documents/Programming/IOT/CargoSafe_EDP/src/StateManager.cpp#L86) on startup:
 
@@ -298,6 +306,31 @@ In `MODE_LARGE_INTERVAL`, the optimal GSM power-saving strategy is calculated ba
 In `MODE_CONTINUOUS`, if the upload interval is configured to be faster than the sensor sampling rate:
 * The system enforces `uploadIntervalMs = samplingIntervalMs` to prevent empty upload cycles.
 
+### 8.3 Web Dashboard Configuration Syncing & Persistence Engine
+To allow parameters and thresholds to be updated remotely, the device integrates a Web Dashboard configuration synchronization mechanism.
+
+#### GET Configuration Endpoint
+The device queries the configuration endpoint:
+`/api/devices/config?device_id=YOUR_ID&api_key=YOUR_KEY`
+It receives a flat JSON response defining the following operational limits:
+* Temp/Humidity thresholds: `temp_hi_set_limit`, `temp_hi_clear_limit`, `temp_lo_set_limit`, `temp_lo_clear_limit`, `hum_hi_set_limit`, `hum_hi_clear_limit`, `hum_lo_set_limit`, `hum_lo_clear_limit`.
+* Mechanical limits: `tilt_limit` (in degrees), `accelerometer_thresh` (shock threshold in Gs).
+* Timing & Mode details: `sampling_interval`, `upload_interval` (both in seconds), and `mode` (`1` = Continuous Mode, other = Large-Interval Deep Sleep Mode).
+
+#### Dual Operational Mode Syncing Logic
+The synchronization strategy differs according to the system's power/profile profile:
+1. **Continuous Mode (Multitasking)**:
+   * Telemetry is uploaded frequently. To conserve cellular data and system power, config fetches are throttled to a maximum of **once every 5 minutes**.
+   * When a change is detected, new values are saved to NVS and applied dynamically. The SHT30 and ADXL345 registers are rewritten on-the-fly under `xI2CMutex` protection.
+   * If the operational mode changes, the ESP32 executes `ESP.restart()` to cleanly boot into the new task schedule.
+2. **Large-Interval Mode (Sequential Deep Sleep)**:
+   * Since the ESP32 wakes up only for a brief active phase before returning to deep sleep, the modem is already registered to the network and active during the `doCommunicate` state.
+   * The system fetches configuration details **on every wakeup cycle** right after uploading telemetry. This ensures configuration changes are applied immediately on the next sleep interval without draining additional battery power.
+   * Any change is saved to NVS. If a mode change is detected, the device reboots immediately. Otherwise, the new limits are written to the sensors and the new sleep duration determines the next deep sleep cycle.
+
+#### Non-Volatile Storage (NVS) Persistence
+Because RAM is lost during ESP32 deep sleep cycles, configuration parameters are stored in the internal flash memory using the ESP32 `<Preferences.h>` library (under NVS namespace `"cargosafe"`). This preserves the fetched parameters across deep sleep boots, hardware resets, and battery replacements.
+
 ---
 
 ## 9. Firmware Working Principle Flow Diagram
@@ -319,13 +352,13 @@ flowchart TD
     CheckManualShutdown -->|Yes| PowerOff[Call enterPowerOffMode & Deep Sleep]
     CheckManualShutdown -->|No| RunInit
     
-    RunInit --> ValidateConfig[Run validateAndCorrectConfig]
-    ValidateConfig --> ModeBranch{Profile Mode?}
+    RunInit --> LoadConfig[Load NVS Config & Run validateAndCorrectConfig]
+    LoadConfig --> ModeBranch{Profile Mode?}
     
     %% Sequential Profile A
     ModeBranch -->|MODE_LARGE_INTERVAL| FSM_Poll[doPoll: Sample environmental & motion sensors]
     FSM_Poll --> FSM_Log[doLog: Append row to SD Card CSV]
-    FSM_Log --> FSM_Comm[doCommunicate: Power ON GSM, wait for network, get GPS/Triangulation fix, HTTP POST]
+    FSM_Log --> FSM_Comm[doCommunicate: Power ON GSM, wait for network, get GPS/LBS fix, HTTP POST, HTTP GET Config Sync]
     FSM_Comm --> FSM_Sleep[doSleep: Set temporary safe thresholds on SHT30, clear interrupts, set EXT1/EXT0/Timer wake, enter Deep Sleep]
     FSM_Sleep --> DeepSleepState[[Deep Sleep: CPU OFF, GSM SLEEP/OFF]]
     DeepSleepState -->|Wakeup Event| Start
@@ -334,7 +367,7 @@ flowchart TD
     ModeBranch -->|MODE_CONTINUOUS| RTOS_Init[Create Mutexes: xI2CMutex, xGPSMutex\nCreate Queue: xTelemetryQueue\nCreate Semaphore: xAlertSemaphore]
     RTOS_Init --> RTOS_Tasks[Spawn 4 Tasks on Core 0 & Core 1]
     
-    subgraph Core 1 [Core 1 - Sensor Sampling & Logging]
+    subgraph Core1 [Core 1 - Sensor Sampling & Logging]
         direction TB
         Task1[vSensorSamplingTask: Priority 3] -->|vTaskDelay| PollSensors[Lock xI2CMutex: read SHT30 & ADXL345]
         PollSensors --> CheckAlarm{Thresholds exceeded?}
@@ -350,7 +383,7 @@ flowchart TD
         LogSD --> BlockQueue
     end
     
-    subgraph Core 0 [Core 0 - Communications & UI]
+    subgraph Core0 [Core 0 - Communications & UI]
         direction TB
         Task3[vCellularTelemetryTask: Priority 2] --> BlockAlert[Block on xAlertSemaphore: uploadIntervalMs timeout]
         BlockAlert --> WakeModem[Wake/Power ON GSM and GNSS]
@@ -359,7 +392,8 @@ flowchart TD
         TimeSync --> GetGPS[Query GPS or LBS cell triangulation location]
         GetGPS --> SaveGPS[Lock xGPSMutex: write lat/lon]
         SaveGPS --> PostServer[HTTP POST JSON telemetry payload]
-        PostServer --> SleepModem[Apply power-saving strategy: SLEEP/POWER_OFF/KEEP_ON]
+        PostServer --> GetConfig[HTTP GET Dashboard Config Sync & NVS Save]
+        GetConfig --> SleepModem[Apply power-saving strategy: SLEEP/POWER_OFF/KEEP_ON]
         SleepModem --> BlockAlert
         
         Task4[vUserInterfaceTask: Priority 1] --> PollButton[Poll Push Button: active LOW]
@@ -374,5 +408,7 @@ flowchart TD
         DelayUI --> PollButton
     end
     
-    RTOS_Tasks --> Core 1
-    RTOS_Tasks --> Core 0
+    RTOS_Tasks --> Core1
+    RTOS_Tasks --> Core0
+```
+

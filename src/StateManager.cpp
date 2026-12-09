@@ -127,6 +127,14 @@ void StateManager::begin(const SystemConfig& cfg) {
     stateManagerInstance = this;
     gsm->setWaitCallback(oledWaitCallback);
     
+    // Set SHT and ADXL driver configs to match our system settings
+    shtConfig.i2c_address = SHT30_I2C_ADDRESS;
+    shtConfig.alert_pin = SHT_ALERT_PIN;
+    adxlConfig.i2c_address = ADXL345_I2C_ADDRESS;
+    
+    // Load config from NVS if available, or write current defaults
+    loadPersistedConfig();
+    
     // Validate and correct any potential configuration errors in-place
     validateAndCorrectConfig(config);
     
@@ -135,12 +143,6 @@ void StateManager::begin(const SystemConfig& cfg) {
     
     // Configure push button GPIO
     pinMode(PUSH_BUTTON_PIN, INPUT_PULLUP);
-    
-    // Set SHT and ADXL driver configs to match our system settings
-    shtConfig.i2c_address = SHT30_I2C_ADDRESS;
-    shtConfig.alert_pin = SHT_ALERT_PIN;
-    
-    adxlConfig.i2c_address = ADXL345_I2C_ADDRESS;
 
     // Create RTOS synchronization primitives
     xI2CMutex = xSemaphoreCreateMutex();
@@ -488,6 +490,9 @@ void StateManager::doCommunicate() {
         } else {
             Serial.println("[FSM Error] HTTP Upload Failed.");
         }
+        
+        // Fetch new configuration details from the web dashboard
+        fetchConfiguration();
     } else {
         Serial.println("[FSM Error] GSM Offline. Cannot upload.");
     }
@@ -985,6 +990,9 @@ void StateManager::vCellularTelemetryTask(void* pvParameters) {
             Serial.println("[CommTask Error] HTTP Upload Failed.");
         }
 
+        // Fetch configuration from the web dashboard
+        self->fetchConfiguration();
+
         // Put GSM to sleep/power off between continuous uploads if the upload interval is large
         if (self->config.uploadIntervalMs >= CYCLE_TIME_GSM_OFF_MS) {
             Serial.println("[CommTask] Powering off GSM module between uploads.");
@@ -1101,4 +1109,224 @@ void StateManager::vUserInterfaceTask(void* pvParameters) {
 
         vTaskDelay(pdMS_TO_TICKS(100)); // Poll every 100 ms
     }
+}
+
+// Global variable/static timer to throttle config fetches in Continuous Mode
+static unsigned long lastConfigFetchTime = 0;
+
+static float getJsonFloatValue(const String& json, const String& key) {
+    int keyPos = json.indexOf("\"" + key + "\"");
+    if (keyPos == -1) return -999.0f; // Indicate key not found
+    int colonPos = json.indexOf(':', keyPos);
+    if (colonPos == -1) return -999.0f;
+    // Find next comma or closing brace
+    int commaPos = json.indexOf(',', colonPos);
+    int bracePos = json.indexOf('}', colonPos);
+    int endPos = (commaPos != -1 && (bracePos == -1 || commaPos < bracePos)) ? commaPos : bracePos;
+    if (endPos == -1) endPos = json.length();
+    
+    String valStr = json.substring(colonPos + 1, endPos);
+    valStr.trim();
+    return valStr.toFloat();
+}
+
+static String extractJson(const String& response) {
+    int start = response.indexOf('{');
+    int end = response.lastIndexOf('}');
+    if (start != -1 && end != -1 && end > start) {
+        return response.substring(start, end + 1);
+    }
+    return "";
+}
+
+void StateManager::loadPersistedConfig() {
+    Preferences prefs;
+    prefs.begin("cargosafe", true); // Open in read-only mode
+
+    // Check if configuration exists by looking for a sentinel key
+    if (prefs.isKey("initialized")) {
+        config.samplingIntervalMs = prefs.getUInt("sample_int", config.samplingIntervalMs);
+        config.uploadIntervalMs = prefs.getUInt("upload_int", config.uploadIntervalMs);
+        config.mode = (SystemMode)prefs.getInt("sys_mode", (int)config.mode);
+        
+        shtConfig.temp_hi_set_limit = prefs.getFloat("t_hi_set", shtConfig.temp_hi_set_limit);
+        shtConfig.temp_hi_clear_limit = prefs.getFloat("t_hi_clr", shtConfig.temp_hi_clear_limit);
+        shtConfig.temp_lo_set_limit = prefs.getFloat("t_lo_set", shtConfig.temp_lo_set_limit);
+        shtConfig.temp_lo_clear_limit = prefs.getFloat("t_lo_clr", shtConfig.temp_lo_clear_limit);
+        
+        shtConfig.hum_hi_set_limit = prefs.getFloat("h_hi_set", shtConfig.hum_hi_set_limit);
+        shtConfig.hum_hi_clear_limit = prefs.getFloat("h_hi_clr", shtConfig.hum_hi_clear_limit);
+        shtConfig.hum_lo_set_limit = prefs.getFloat("h_lo_set", shtConfig.hum_lo_set_limit);
+        shtConfig.hum_lo_clear_limit = prefs.getFloat("h_lo_clr", shtConfig.hum_lo_clear_limit);
+        
+        adxlConfig.tiltThreshold = prefs.getFloat("tilt_lim", adxlConfig.tiltThreshold);
+        adxlConfig.threshTap = prefs.getFloat("accel_th", adxlConfig.threshTap);
+        
+        Serial.println("[Config] Persisted configuration loaded from NVS.");
+    } else {
+        prefs.end();
+        Serial.println("[Config] No NVS configuration found. Writing current defaults...");
+        savePersistedConfig();
+        return;
+    }
+    prefs.end();
+}
+
+void StateManager::savePersistedConfig() {
+    Preferences prefs;
+    prefs.begin("cargosafe", false); // Open in read-write mode
+    
+    prefs.putBool("initialized", true);
+    prefs.putUInt("sample_int", config.samplingIntervalMs);
+    prefs.putUInt("upload_int", config.uploadIntervalMs);
+    prefs.putInt("sys_mode", (int)config.mode);
+    
+    prefs.putFloat("t_hi_set", shtConfig.temp_hi_set_limit);
+    prefs.putFloat("t_hi_clr", shtConfig.temp_hi_clear_limit);
+    prefs.putFloat("t_lo_set", shtConfig.temp_lo_set_limit);
+    prefs.putFloat("t_lo_clr", shtConfig.temp_lo_clear_limit);
+    
+    prefs.putFloat("h_hi_set", shtConfig.hum_hi_set_limit);
+    prefs.putFloat("h_hi_clr", shtConfig.hum_hi_clear_limit);
+    prefs.putFloat("h_lo_set", shtConfig.hum_lo_set_limit);
+    prefs.putFloat("h_lo_clr", shtConfig.hum_lo_clear_limit);
+    
+    prefs.putFloat("tilt_lim", adxlConfig.tiltThreshold);
+    prefs.putFloat("accel_th", adxlConfig.threshTap);
+    
+    prefs.end();
+    Serial.println("[Config] Configuration successfully saved to NVS.");
+}
+
+bool StateManager::fetchConfiguration() {
+    if (!gsmInitialized || !gsm->isNetworkConnected()) {
+        Serial.println("[Config] GSM not ready or offline. Skipping config fetch.");
+        return false;
+    }
+    
+    // Throttle config fetches in Continuous Mode to avoid excessive network traffic
+    if (config.mode == SystemMode::MODE_CONTINUOUS) {
+        if (lastConfigFetchTime != 0 && (millis() - lastConfigFetchTime < 300000)) {
+            return false;
+        }
+    }
+    lastConfigFetchTime = millis();
+    
+    // Construct config endpoint URL: /api/devices/config?device_id=YOUR_ID&api_key=YOUR_KEY
+    String configUrl = "http://devicemanager.enetlk.com/api/devices/config?device_id=" + String(DEVICE_ID) + "&api_key=" + String(API_KEY);
+    
+    Serial.printf("[Config] Fetching configuration from: %s\n", configUrl.c_str());
+    
+    String responseBody = "";
+    bool getSuccess = gsm->sendHTTPGet(configUrl, GSM_HTTP_HEADERS, responseBody);
+    if (!getSuccess || responseBody.length() == 0) {
+        Serial.println("[Config Error] Failed to fetch configuration from server.");
+        return false;
+    }
+    
+    // Extract JSON string from response body
+    String jsonStr = extractJson(responseBody);
+    if (jsonStr.length() == 0) {
+        Serial.println("[Config Error] Response body does not contain valid JSON.");
+        return false;
+    }
+    
+    Serial.printf("[Config] Received JSON: %s\n", jsonStr.c_str());
+    
+    // Parse values from JSON
+    float temp_hi_set = getJsonFloatValue(jsonStr, "temp_hi_set_limit");
+    float temp_hi_clr = getJsonFloatValue(jsonStr, "temp_hi_clear_limit");
+    float temp_lo_set = getJsonFloatValue(jsonStr, "temp_lo_set_limit");
+    float temp_lo_clr = getJsonFloatValue(jsonStr, "temp_lo_clear_limit");
+    
+    float hum_hi_set = getJsonFloatValue(jsonStr, "hum_hi_set_limit");
+    float hum_hi_clr = getJsonFloatValue(jsonStr, "hum_hi_clear_limit");
+    float hum_lo_set = getJsonFloatValue(jsonStr, "hum_lo_set_limit");
+    float hum_lo_clr = getJsonFloatValue(jsonStr, "hum_lo_clear_limit");
+    
+    float tilt_lim = getJsonFloatValue(jsonStr, "tilt_limit");
+    float accel_th = getJsonFloatValue(jsonStr, "accelerometer_thresh");
+    
+    float sampling_int = getJsonFloatValue(jsonStr, "sampling_interval");
+    float upload_int = getJsonFloatValue(jsonStr, "upload_interval");
+    float mode_val = getJsonFloatValue(jsonStr, "mode");
+    
+    bool changed = false;
+    bool modeChanged = false;
+    
+    // Update SHT30 alert settings
+    if (temp_hi_set != -999.0f && temp_hi_set != shtConfig.temp_hi_set_limit) { shtConfig.temp_hi_set_limit = temp_hi_set; changed = true; }
+    if (temp_hi_clr != -999.0f && temp_hi_clr != shtConfig.temp_hi_clear_limit) { shtConfig.temp_hi_clear_limit = temp_hi_clr; changed = true; }
+    if (temp_lo_set != -999.0f && temp_lo_set != shtConfig.temp_lo_set_limit) { shtConfig.temp_lo_set_limit = temp_lo_set; changed = true; }
+    if (temp_lo_clr != -999.0f && temp_lo_clr != shtConfig.temp_lo_clear_limit) { shtConfig.temp_lo_clear_limit = temp_lo_clr; changed = true; }
+    
+    if (hum_hi_set != -999.0f && hum_hi_set != shtConfig.hum_hi_set_limit) { shtConfig.hum_hi_set_limit = hum_hi_set; changed = true; }
+    if (hum_hi_clr != -999.0f && hum_hi_clr != shtConfig.hum_hi_clear_limit) { shtConfig.hum_hi_clear_limit = hum_hi_clr; changed = true; }
+    if (hum_lo_set != -999.0f && hum_lo_set != shtConfig.hum_lo_set_limit) { shtConfig.hum_lo_set_limit = hum_lo_set; changed = true; }
+    if (hum_lo_clr != -999.0f && hum_lo_clr != shtConfig.hum_lo_clear_limit) { shtConfig.hum_lo_clear_limit = hum_lo_clr; changed = true; }
+    
+    // Update ADXL345 alert settings
+    if (tilt_lim != -999.0f && tilt_lim != adxlConfig.tiltThreshold) { adxlConfig.tiltThreshold = tilt_lim; changed = true; }
+    if (accel_th != -999.0f && accel_th != adxlConfig.threshTap) { adxlConfig.threshTap = accel_th; changed = true; }
+    
+    // Update intervals (convert seconds to milliseconds)
+    if (sampling_int != -999.0f) {
+        uint32_t newSampIntMs = (uint32_t)(sampling_int * 1000.0f);
+        if (newSampIntMs != config.samplingIntervalMs) {
+            config.samplingIntervalMs = newSampIntMs;
+            changed = true;
+        }
+    }
+    
+    if (upload_int != -999.0f) {
+        uint32_t newUploadIntMs = (uint32_t)(upload_int * 1000.0f);
+        if (newUploadIntMs != config.uploadIntervalMs) {
+            config.uploadIntervalMs = newUploadIntMs;
+            changed = true;
+        }
+    }
+    
+    // Update system mode
+    if (mode_val != -999.0f) {
+        SystemMode newMode = (mode_val == 1.0f) ? SystemMode::MODE_CONTINUOUS : SystemMode::MODE_LARGE_INTERVAL;
+        if (newMode != config.mode) {
+            config.mode = newMode;
+            changed = true;
+            modeChanged = true;
+        }
+    }
+    
+    if (changed) {
+        Serial.println("[Config] Settings updated from server. Saving to NVS...");
+        savePersistedConfig();
+        
+        // Re-validate and correct configuration
+        validateAndCorrectConfig(config);
+        
+        if (modeChanged) {
+            Serial.println("[Config] System Mode changed! Restarting ESP32 to apply...");
+            delay(1000);
+            ESP.restart();
+        } else {
+            // Apply sensor changes dynamically to hardware registers (with mutex protection)
+            if (shtInitialized && xI2CMutex != NULL) {
+                if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                    sht30_init(shtConfig);
+                    xSemaphoreGive(xI2CMutex);
+                    Serial.println("[Config] SHT30 hardware alert limits updated.");
+                }
+            }
+            if (adxlInitialized && xI2CMutex != NULL) {
+                if (xSemaphoreTake(xI2CMutex, portMAX_DELAY) == pdTRUE) {
+                    adxl345_init(&Wire, adxlConfig);
+                    xSemaphoreGive(xI2CMutex);
+                    Serial.println("[Config] ADXL345 hardware thresholds updated.");
+                }
+            }
+        }
+    } else {
+        Serial.println("[Config] Fetch complete. No changes detected.");
+    }
+    
+    return true;
 }

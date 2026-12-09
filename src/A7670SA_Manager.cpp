@@ -477,6 +477,58 @@ bool A7670SA_Manager::sendHTTPPost(const String& url, const String& headers, con
     return success;
 }
 
+bool A7670SA_Manager::sendHTTPGet(const String& url, const String& headers, String& responseBody) {
+    responseBody = "";
+
+    // Activate PDP context 1 to ensure a valid connection context is open
+    sendCustomAT("AT+CGACT=1,1", 3000);
+
+    sendCustomAT("AT+HTTPTERM", 1000, false); // Terminate previous sessions
+    sendCustomAT("AT+HTTPINIT", 2000);
+    
+    String urlCmd = "AT+HTTPPARA=\"URL\",\"" + url + "\"";
+    sendCustomAT(urlCmd, 1000);
+    
+    sendCustomAT("AT+HTTPPARA=\"CID\",1", 1000); // Bind PDP Context (Required)
+    
+    if (headers.length() > 0) {
+        String headerCmd = "AT+HTTPPARA=\"USERDATA\",\"" + headers + "\"";
+        sendCustomAT(headerCmd, 1000);
+    }
+
+    // Execute GET
+    String actionRes = sendCustomAT("AT+HTTPACTION=0", 10000, true, "+HTTPACTION:");
+    bool success = false;
+    int actionPos = actionRes.indexOf("+HTTPACTION:");
+    if (actionPos != -1) {
+        int firstComma = actionRes.indexOf(',', actionPos);
+        int secondComma = actionRes.indexOf(',', firstComma + 1);
+        if (firstComma != -1 && secondComma != -1) {
+            String statusCodeStr = actionRes.substring(firstComma + 1, secondComma);
+            statusCodeStr.trim();
+            int statusCode = statusCodeStr.toInt();
+            
+            // Parse data length
+            String dataLenStr = actionRes.substring(secondComma + 1);
+            dataLenStr.trim();
+            int dataLen = dataLenStr.toInt();
+            
+            if (statusCode >= 200 && statusCode < 300) {
+                success = true;
+                if (dataLen > 0) {
+                    String readCmd = "AT+HTTPREAD=0," + String(dataLen);
+                    responseBody = sendCustomAT(readCmd, 5000, true);
+                }
+            } else {
+                Serial.printf("[GSM Debug] HTTP GET Error Status: %d, Data Length: %d\n", statusCode, dataLen);
+            }
+        }
+    }
+
+    sendCustomAT("AT+HTTPTERM", 1000);
+    return success;
+}
+
 bool A7670SA_Manager::syncSystemTimeWithNetwork() {
     String res = sendCustomAT("AT+CCLK?", 2000, true);
     int cclkPos = res.indexOf("+CCLK:");

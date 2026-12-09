@@ -42,6 +42,7 @@ public:
     // Communications
     bool sendSMS(const String& number, const String& text);
     bool sendHTTPPost(const String& url, const String& headers, const String& jsonData);
+    bool sendHTTPGet(const String& url, const String& headers, String& responseBody);
     
     // Time Synchronization
     bool syncSystemTimeWithNetwork();

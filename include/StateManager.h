@@ -9,6 +9,7 @@
 #include "OLED_Manager.h"
 #include "SDCARD_Manager.h"
 #include "A7670SA_Manager.h"
+#include <Preferences.h>
 
 // Include FreeRTOS library headers
 #include "freertos/FreeRTOS.h"
@@ -105,6 +106,11 @@ private:
     // Helper functions
     void configureDeepSleepWakeups();
     void enterPowerOffMode();
+    
+    // Configuration persistence and retrieval
+    void loadPersistedConfig();
+    void savePersistedConfig();
+    bool fetchConfiguration();
 
     // FreeRTOS Handles
     SemaphoreHandle_t xI2CMutex;
